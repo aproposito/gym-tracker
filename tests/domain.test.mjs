@@ -147,6 +147,7 @@ test("la sesión siguiente recupera pesos de la última sesión equivalente", ()
 
 test("solo las series completadas producen récords y puntos de progreso", () => {
   let state = createDefaultState();
+  state.routines[0].exercises.push({ id: "a-plank", name: "Plancha de prueba", setCount: 2, measure: "seconds", targetMin: 60, targetMax: 60 });
   state = createWorkoutSession(state, "routine-a", { idFactory: idFactory() });
   const row = state.activeSession.exercises[0];
   row.sets[0].weight = "45";

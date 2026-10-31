@@ -559,6 +559,30 @@ h3 {
   gap: 7px;
 }
 
+.round-fields { display: grid; grid-template-columns: 1.4fr 1.1fr 0.85fr; gap: 8px; }
+.round-fields label { min-width: 0; }
+.round-fields label > span { display: block; color: var(--muted); font-size: 0.72rem; margin-bottom: 6px; }
+.round-input { display: flex; align-items: center; gap: 4px; min-height: 48px; padding: 0 8px; border: 1px solid var(--line); border-radius: 8px; background: white; }
+.round-input:focus-within { border-color: var(--green); }
+.round-input input { min-width: 0; width: 100%; height: 46px; padding: 0; border: 0; background: transparent; font-weight: 730; font-variant-numeric: tabular-nums; }
+.round-input span { color: var(--muted); font-size: 0.75rem; }
+.round-input input:disabled { color: var(--muted); opacity: 1; }
+.round-previous { margin: 10px 0 18px; font-size: 0.78rem; color: var(--muted); }
+.round-segments { display: grid; grid-template-columns: repeat(var(--round-count), minmax(0, 1fr)); gap: 4px; }
+.round-segments span { height: 10px; background: var(--surface-muted); border-radius: 3px; }
+.round-segments .complete { background: var(--green); }
+.round-segments .current { outline: 2px solid var(--green); outline-offset: -2px; }
+.round-status { margin-top: 18px; text-align: center; color: var(--muted); font-size: 0.88rem; }
+.round-clock { margin: 6px 0 16px; text-align: center; font-size: 2.8rem; font-weight: 800; font-variant-numeric: tabular-nums; }
+.round-exercise > .full { margin-top: 8px; }
+.round-exercise .round-toggle { background: var(--green); }
+.round-exercise > .secondary-button { background: var(--surface); border: 1px solid var(--line); color: var(--text); }
+.round-undo { display: block; margin: 8px auto 0; min-height: 48px; }
+.round-details { margin-top: 8px; border-top: 1px solid var(--line); }
+.round-details summary { padding: 16px 0; min-height: 48px; cursor: pointer; font-size: 0.85rem; }
+.round-completed { display: grid; grid-template-columns: 24px minmax(0, 1.3fr) minmax(0, 1fr); gap: 8px; align-items: center; }
+.round-completed input { min-width: 0; }
+
 .set-row {
   display: grid;
   grid-template-columns: 40px minmax(0, 1fr) minmax(0, 1fr) 48px;

@@ -1,10 +1,11 @@
-const CACHE_NAME = "gym-tracker-v19";
+const CACHE_NAME = "gym-tracker-v20";
 const APP_SHELL = [
   "./",
   "./index.html",
-  "./styles.css?v=19",
-  "./app.js?v=19",
-  "./domain.js?v=19",
+  "./styles.css?v=20",
+  "./app.js?v=20",
+  "./domain.js?v=20",
+  "./rounds.js",
   "./readiness.js",
   "./manifest.webmanifest",
   "./icon.svg",

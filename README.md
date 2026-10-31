@@ -14,6 +14,10 @@ conexión después de la primera carga.
 - Descarte seguro: no cambia plantillas, historial, pesos ni récords.
 - Historial, PR, evolución por ejercicio y volumen semanal.
 - Ejercicios medidos en repeticiones o segundos.
+- Farmer Walk en A y B: 6 rondas de 30 segundos, kg por mano y temporizador
+  persistente en una ficha compacta. Las rondas se confirman manualmente y el
+  detalle queda plegado. Peso, duración y rondas son editables; los cambios solo
+  afectan a las rondas pendientes. Plancha se conserva en C y se retira de A.
 - Copia de seguridad por descarga, compartir e importación JSON, y exportación CSV.
 - Readiness con Apple Salud **como capa opcional**.
 - Instalación PWA y funcionamiento offline.

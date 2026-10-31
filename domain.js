@@ -1,3 +1,5 @@
+import { isRoundExercise } from "./rounds.js";
+
 export const STORAGE_KEY = "gymTracker.v3";
 export const LEGACY_STORAGE_KEYS = ["gymTracker.v2", "gymTracker.v1"];
 export const SCHEMA_VERSION = 3;
@@ -187,21 +189,26 @@ export function createWorkoutSession(state, routineId, options = {}) {
       templateExerciseId: exercise.id,
       name: exercise.name,
       measure: exercise.measure,
-      progression,
+      ...(isRoundExercise(exercise) ? { format: "rounds", roundTimer: null } : {}),
+      progression: isRoundExercise(exercise) ? null : progression,
       sets: Array.from({ length: exercise.setCount }, (_, setIndex) => {
-        const previousSet = previousExercise?.sets?.[setIndex];
+        const previousSet = isRoundExercise(exercise)
+          ? previousExercise?.sets?.filter((set) => set.done)[setIndex]
+          : previousExercise?.sets?.[setIndex];
         const previousWeight = cleanWeight(previousSet?.weight);
         const previousReps = toPositiveInteger(previousSet?.reps);
         return {
           targetMin: exercise.targetMin,
           targetMax: exercise.targetMax,
           target: exercise.targetMax,
-          weight: exercise.measure === "reps"
+          weight: isRoundExercise(exercise)
+            ? previousWeight || cleanWeight(exercise.defaultWeight)
+            : exercise.measure === "reps"
             ? progression.suggestedWeight || previousWeight || cleanWeight(exercise.defaultWeight)
             : "",
           previousWeight,
           previousReps,
-          reps: progression.suggestedReps,
+          reps: isRoundExercise(exercise) ? null : progression.suggestedReps,
           done: false,
           completedAt: null
         };
@@ -245,6 +252,7 @@ export function completeWorkoutSession(state, options = {}) {
     ? Math.max(0, Math.round((completedTime - startedTime) / 1000))
     : 0;
   delete session.restTimer;
+  session.exercises.forEach((exercise) => { delete exercise.roundTimer; });
 
   const nextState = {
     ...cloneData(state),
@@ -680,24 +688,27 @@ export function buildDefaultRoutines() {
     {
       id: "routine-a",
       name: "Rutina A",
+      farmerWalkUpdated: true,
       exercises: [
         templateExercise("a-row", "Remo", 3, 9),
         templateExercise("a-hip-thrust", "Hip thrust", 3, 12),
         templateExercise("a-chest-press", "Press máquina", 3, 9),
         templateExercise("a-goblet-squat", "Sentadillas goblet", 3, 12),
-        templateExercise("a-plank", "Plancha", 2, 60, "seconds")
+        farmerWalkExercise("a-farmer-walk")
       ]
     },
     {
       id: "routine-b",
       name: "Rutina B",
       legPressTriconUpdated: true,
+      farmerWalkUpdated: true,
       exercises: [
         templateExercise("b-machine-squat", "Leg Press", 3, 9),
         templateExercise("b-lat-pulldown", "Jalón máquina", 3, 9),
         templateExercise("b-shoulder-press", "Press militar máquina", 3, 9),
         templateExercise("b-leg-curl", "Curl femoral máquina", 3, 10),
-        templateExercise("b-abdominal", "Máquina abdominal", 3, 10)
+        templateExercise("b-abdominal", "Máquina abdominal", 3, 10),
+        farmerWalkExercise("b-farmer-walk")
       ]
     },
     {
@@ -762,8 +773,12 @@ function templateExercise(id, name, setCount, target, measure = "reps") {
   return { ...draft, increment: defaultIncrement(draft) };
 }
 
+function farmerWalkExercise(id) {
+  return { id, name: "Farmer Walk", format: "rounds", measure: "seconds", style: "volumen", setCount: 6, targetMin: 30, targetMax: 30, defaultWeight: "", increment: 5 };
+}
+
 function normalizeRoutine(routine, index = 0) {
-  const exercises = Array.isArray(routine.exercises)
+  let exercises = Array.isArray(routine.exercises)
     ? routine.exercises.map(normalizeTemplateExercise)
     : [];
   if (routine.id === "routine-b" && !routine.legPressTriconUpdated) {
@@ -775,10 +790,20 @@ function normalizeRoutine(routine, index = 0) {
       }
     });
   }
+  const farmerRoutine = ["routine-a", "routine-b"].includes(routine.id);
+  if (farmerRoutine && !routine.farmerWalkUpdated) {
+    if (routine.id === "routine-a") {
+      exercises = exercises.filter((exercise) => exercise.id !== "a-plank" && normalizeName(exercise.name) !== "plancha");
+    }
+    const existing = exercises.find((exercise) => normalizeName(exercise.name) === "farmer walk");
+    if (existing) Object.assign(existing, { format: "rounds", measure: "seconds", setCount: 6, targetMin: 30, targetMax: 30 });
+    else exercises.push(farmerWalkExercise(routine.id === "routine-a" ? "a-farmer-walk" : "b-farmer-walk"));
+  }
   return {
     id: routine.id || `routine-${index + 1}-${createId()}`,
     name: String(routine.name || `Rutina ${index + 1}`).trim(),
     exercises,
+    ...(farmerRoutine ? { farmerWalkUpdated: true } : {}),
     ...(routine.id === "routine-b" ? { legPressTriconUpdated: true } : {})
   };
 }
@@ -817,7 +842,8 @@ function normalizeTemplateExercise(exercise, index = 0) {
     targetMin,
     targetMax,
     measure,
-    defaultWeight
+    defaultWeight,
+    ...(isRoundExercise(exercise) ? { format: "rounds", targetMax: targetMin } : {})
   };
   const increment = Number(exercise.increment);
   return {
@@ -869,6 +895,17 @@ function normalizeSessionExercise(exercise, index = 0) {
     name: String(exercise.name || "Ejercicio sin nombre").trim(),
     measure,
     progression: exercise.progression || null,
+    ...(isRoundExercise(exercise) ? {
+      format: "rounds",
+      roundTimer: exercise.roundTimer && Number.isInteger(exercise.roundTimer.index)
+        && sourceSets[exercise.roundTimer.index] && !sourceSets[exercise.roundTimer.index].done
+        ? {
+          index: exercise.roundTimer.index,
+          remaining: clampInteger(exercise.roundTimer.remaining, 0, 999, 30),
+          running: Boolean(exercise.roundTimer.running && Number.isFinite(exercise.roundTimer.endsAt)),
+          endsAt: Number.isFinite(exercise.roundTimer.endsAt) ? exercise.roundTimer.endsAt : null
+        } : null
+    } : {}),
     sets: sourceSets.map((set) => {
       const min = clampInteger(
         set.targetMin ?? set.target ?? set.reps ?? parsed.target,

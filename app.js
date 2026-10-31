@@ -24,7 +24,8 @@ import {
   normalizeState,
   todayKey,
   updateReadinessCheckin
-} from "./domain.js?v=19";
+} from "./domain.js?v=20";
+import { isRoundExercise, currentRoundIndex, roundRemaining, toggleRoundTimer, completeRound, undoRound, editPendingRounds } from "./rounds.js";
 import {
   computeDailyReadiness,
   mergeHealthDays,
@@ -174,6 +175,7 @@ function bindEvents() {
   elements.discardWorkoutButton.addEventListener("click", () => openDialog(elements.discardDialog));
   elements.confirmDiscardButton.addEventListener("click", confirmDiscardWorkout);
   elements.sessionExerciseList.addEventListener("input", handleSessionInput);
+  elements.sessionExerciseList.addEventListener("change", handleRoundChange);
   elements.sessionExerciseList.addEventListener("click", handleSessionClick);
   elements.timerToggleButton.addEventListener("click", toggleRestTimer);
   elements.timerResetButton.addEventListener("click", resetRestTimer);
@@ -442,11 +444,18 @@ function renderSession() {
   elements.sessionProgressText.textContent = `${totals.done} de ${totals.total} series`;
   elements.sessionProgressPercent.textContent = `${percentage}%`;
   elements.sessionProgressBar.style.width = `${percentage}%`;
+  const openDetails = [...elements.sessionExerciseList.querySelectorAll("details[open]")].map((node) => node.closest("[data-session-exercise-id]").dataset.sessionExerciseId);
   elements.sessionExerciseList.innerHTML = session.exercises.map(sessionExerciseHtml).join("");
+  openDetails.forEach((id) => {
+    const article = [...elements.sessionExerciseList.children].find((node) => node.dataset.sessionExerciseId === id);
+    const details = article?.querySelector("details");
+    if (details) details.open = true;
+  });
   renderTimer();
 }
 
 function sessionExerciseHtml(exercise) {
+  if (isRoundExercise(exercise)) return roundExerciseHtml(exercise);
   const completed = exercise.sets.filter((set) => set.done).length;
   const unit = exercise.measure === "seconds" ? "seg" : "reps";
   const first = exercise.sets[0];
@@ -467,6 +476,82 @@ function sessionExerciseHtml(exercise) {
         ${exercise.sets.map((set, index) => sessionSetHtml(exercise, set, index)).join("")}
       </div>
     </article>`;
+}
+
+function roundExerciseHtml(exercise) {
+  const index = currentRoundIndex(exercise);
+  const completed = exercise.sets.filter((set) => set.done).length;
+  const set = exercise.sets[index] || exercise.sets.at(-1);
+  const timer = exercise.roundTimer;
+  const finished = index < 0;
+  const remaining = roundRemaining(exercise);
+  return `
+    <article class="exercise-card round-exercise" data-session-exercise-id="${escapeAttribute(exercise.id)}">
+      <div class="exercise-header"><div><h2>${escapeHtml(exercise.name)}</h2><p>${exercise.sets.length} rondas × ${set.target} seg</p></div><span class="exercise-progress">${completed}/${exercise.sets.length}</span></div>
+      <div class="round-fields">
+        <label><span>Peso por mano</span><div class="round-input"><input aria-label="Peso por mano" type="number" inputmode="decimal" min="0" step="0.5" value="${escapeAttribute(set.weight)}" data-round-field="weight" ${finished ? "disabled" : ""}><span>kg</span></div></label>
+        <label><span>Duración</span><div class="round-input"><input aria-label="Segundos por ronda" type="number" inputmode="numeric" min="1" max="999" value="${set.target}" data-round-field="duration" ${timer || finished ? "disabled" : ""}><span>seg</span></div></label>
+        <label><span>Rondas</span><div class="round-input"><input aria-label="Número de rondas" type="number" inputmode="numeric" min="${Math.max(1, completed)}" max="12" value="${exercise.sets.length}" data-round-field="count" ${timer ? "disabled" : ""}></div></label>
+      </div>
+      <p class="round-previous">${set.previousWeight ? `Anterior: ${escapeHtml(set.previousWeight)} kg por mano` : "Sin peso anterior"}</p>
+      <div class="round-segments" style="--round-count: ${exercise.sets.length}" aria-hidden="true">${exercise.sets.map((round, i) => `<span class="${round.done ? "complete" : timer && i === index ? "current" : ""}"></span>`).join("")}</div>
+      <p class="round-status" aria-live="polite">${finished ? "Todas las rondas completadas" : `Ronda ${index + 1} de ${exercise.sets.length}`}</p>
+      ${finished ? "" : `<div class="round-clock" role="timer" aria-label="Tiempo de ronda">${formatTimer(remaining)}</div>
+        <button class="primary-button full round-toggle" type="button" data-round-action="timer" ${remaining === 0 ? "disabled" : ""}>${timer?.running ? "Ⅱ Pausar" : remaining === 0 ? "Tiempo terminado" : timer ? "▶ Continuar" : `▶ Iniciar ronda ${index + 1}`}</button>
+        <button class="secondary-button full" type="button" data-round-action="complete">✓ Marcar ronda completada</button>`}
+      <button class="text-button round-undo" type="button" data-round-action="undo" ${!completed || timer ? "disabled" : ""}>↶ Deshacer última</button>
+      ${completed ? `<details class="round-details"><summary>Ver ${completed} ${completed === 1 ? "ronda completada" : "rondas completadas"}</summary><div class="set-list">${exercise.sets.map((round, i) => round.done ? `<div class="round-completed" data-set-index="${i}"><span>${i + 1}</span><label class="weight-input"><input aria-label="Peso por mano de la ronda ${i + 1}" type="number" inputmode="decimal" min="0" step="0.5" value="${escapeAttribute(round.weight)}" data-session-weight><span>kg/mano</span></label><label class="reps-input"><input aria-label="Segundos de la ronda ${i + 1}" type="number" inputmode="numeric" min="1" max="999" value="${round.reps}" data-session-reps><span>seg</span></label></div>` : "").join("")}</div></details>` : ""}
+    </article>`;
+}
+
+function roundExerciseFor(target) {
+  const article = target.closest("[data-session-exercise-id]");
+  return state.activeSession?.exercises.find((exercise) => exercise.id === article?.dataset.sessionExerciseId && isRoundExercise(exercise));
+}
+
+function handleRoundChange(event) {
+  if (!event.target.matches("[data-round-field]")) return;
+  const exercise = roundExerciseFor(event.target);
+  if (!exercise) return;
+  editPendingRounds(exercise, event.target.dataset.roundField, event.target.value);
+  saveState();
+  if (event.target.dataset.roundField !== "weight") {
+    const article = event.target.closest("[data-session-exercise-id]");
+    const index = currentRoundIndex(exercise);
+    const set = exercise.sets[index] || exercise.sets.at(-1);
+    article.querySelector(".exercise-header p").textContent = `${exercise.sets.length} rondas × ${set.target} seg`;
+    article.querySelector(".exercise-progress").textContent = `${exercise.sets.filter((item) => item.done).length}/${exercise.sets.length}`;
+    article.querySelector('[data-round-field="count"]').value = exercise.sets.length;
+    article.querySelector('[data-round-field="duration"]').value = set.target;
+    const segments = article.querySelector(".round-segments");
+    segments.style.setProperty("--round-count", exercise.sets.length);
+    segments.innerHTML = exercise.sets.map((round) => `<span class="${round.done ? "complete" : ""}"></span>`).join("");
+    if (index < 0 || !article.querySelector(".round-clock")) renderSession();
+    else {
+      article.querySelector(".round-clock").textContent = formatTimer(roundRemaining(exercise));
+      article.querySelector(".round-status").textContent = `Ronda ${index + 1} de ${exercise.sets.length}`;
+    }
+  }
+}
+
+function handleRoundClick(event) {
+  const button = event.target.closest("[data-round-action]");
+  const exercise = button && roundExerciseFor(button);
+  if (!exercise) return;
+  const action = button.dataset.roundAction;
+  if (action === "timer") {
+    // Work and rest share the screen, but only one countdown runs at a time.
+    state.activeSession.exercises.filter(isRoundExercise).forEach((other) => {
+      if (other !== exercise && other.roundTimer?.running) toggleRoundTimer(other);
+    });
+    const rest = state.activeSession.restTimer;
+    if (rest.running) Object.assign(rest, { remaining: effectiveTimerRemaining(rest), running: false, endsAt: null });
+    toggleRoundTimer(exercise);
+  }
+  if (action === "complete" && completeRound(exercise)) startRestTimer();
+  if (action === "undo") undoRound(exercise);
+  saveState();
+  renderSession();
 }
 
 function sessionSetHtml(exercise, set, index) {
@@ -538,6 +623,11 @@ function progressionHint(progression) {
 }
 
 function handleSessionInput(event) {
+  if (event.target.matches('[data-round-field="weight"]')) {
+    const exercise = roundExerciseFor(event.target);
+    if (exercise) { editPendingRounds(exercise, "weight", event.target.value); saveState(); }
+    return;
+  }
   const isWeight = event.target.matches("[data-session-weight]");
   const isReps = event.target.matches("[data-session-reps]");
   if ((!isWeight && !isReps) || !state.activeSession) return;
@@ -558,6 +648,7 @@ function handleSessionInput(event) {
 }
 
 function handleSessionClick(event) {
+  if (event.target.closest("[data-round-action]")) { handleRoundClick(event); return; }
   const button = event.target.closest("[data-toggle-set]");
   if (!button || !state.activeSession) return;
   const exerciseElement = button.closest("[data-session-exercise-id]");
@@ -647,6 +738,7 @@ function effectiveTimerRemaining(timer) {
 function renderTimer() {
   const timer = state.activeSession?.restTimer;
   if (!timer) return;
+  elements.timerDock.hidden = state.activeSession.exercises.some((exercise) => isRoundExercise(exercise) && exercise.roundTimer);
   const remaining = effectiveTimerRemaining(timer);
   elements.timerDisplay.textContent = formatTimer(remaining);
   elements.timerToggleButton.textContent = timer.running ? "Pausar" : remaining === 0 ? "Repetir" : "Iniciar";
@@ -655,6 +747,20 @@ function renderTimer() {
 function tickClocks() {
   const session = state.activeSession;
   if (!session) return;
+  session.exercises.filter(isRoundExercise).forEach((exercise) => {
+    if (!exercise.roundTimer?.running) return;
+    const remaining = roundRemaining(exercise);
+    const article = [...elements.sessionExerciseList.children].find((node) => node.dataset.sessionExerciseId === exercise.id);
+    const clock = article?.querySelector(".round-clock");
+    if (clock) clock.textContent = formatTimer(remaining);
+    if (remaining === 0) {
+      Object.assign(exercise.roundTimer, { remaining: 0, running: false, endsAt: null });
+      saveState();
+      renderSession();
+      showToast("Ronda terminada. Confirma cuando la hayas completado.");
+      if (navigator.vibrate) navigator.vibrate([120, 80, 120]);
+    }
+  });
   const elapsed = Math.max(0, Math.floor((Date.now() - Date.parse(session.startedAt)) / 1000));
   elements.sessionElapsed.textContent = formatTimer(elapsed, true);
   const timer = session.restTimer;
@@ -883,12 +989,14 @@ function historyExerciseHtml(exercise) {
   return `
     <div class="history-exercise">
       <strong>${escapeHtml(exercise.name)}</strong>
-      <p>${exercise.sets.length} series · objetivo ${escapeHtml(range)}</p>
+      <p>${exercise.sets.length} ${isRoundExercise(exercise) ? "rondas" : "series"} · objetivo ${escapeHtml(range)}</p>
       <div class="history-set-list">
         ${exercise.sets.map((set, index) => {
           // Se muestra lo realizado; el historial anterior a V3 no lo registró.
           const done = set.reps ? `${set.reps} ${unit}` : `? ${unit}`;
-          const value = exercise.measure === "seconds"
+          const value = isRoundExercise(exercise)
+            ? `${set.weight || "--"} kg/mano · ${done}`
+            : exercise.measure === "seconds"
             ? done
             : `${set.weight || "--"} kg · ${done}`;
           return `<span class="${set.done ? "done" : ""}">${index + 1}: ${escapeHtml(value)}</span>`;
@@ -1046,6 +1154,7 @@ function renderRoutines() {
 }
 
 function editableExerciseHtml(exercise, index, total) {
+  if (isRoundExercise(exercise)) return editableRoundExerciseHtml(exercise, index, total);
   return `
     <article class="edit-exercise" data-template-exercise-id="${escapeAttribute(exercise.id)}">
       <div class="edit-exercise-header">
@@ -1089,6 +1198,15 @@ function editableExerciseHtml(exercise, index, total) {
         <button class="danger-button" type="button" data-edit-action="remove">Quitar</button>
       </div>
     </article>`;
+}
+
+function editableRoundExerciseHtml(exercise, index, total) {
+  return `<article class="edit-exercise" data-template-exercise-id="${escapeAttribute(exercise.id)}">
+    <div class="edit-exercise-header"><input type="text" value="${escapeAttribute(exercise.name)}" data-edit-field="name" aria-label="Nombre del ejercicio"><div class="reorder-actions"><button type="button" data-edit-action="move-up" aria-label="Subir ejercicio" ${index === 0 ? "disabled" : ""}>↑</button><button type="button" data-edit-action="move-down" aria-label="Bajar ejercicio" ${index === total - 1 ? "disabled" : ""}>↓</button></div></div>
+    <div class="form-grid two-columns"><label><span>Rondas</span><input type="number" min="1" max="12" value="${exercise.setCount}" data-edit-field="setCount"></label><label><span>Segundos por ronda</span><input type="number" min="1" max="999" value="${exercise.targetMin}" data-edit-field="duration"></label></div>
+    <label><span>Peso inicial por mano (kg)</span><input type="number" inputmode="decimal" min="0" step="0.5" value="${escapeAttribute(exercise.defaultWeight)}" data-edit-field="defaultWeight"></label>
+    <div class="edit-exercise-actions"><button class="secondary-button" type="button" data-edit-action="save">Guardar</button><button class="danger-button" type="button" data-edit-action="remove">Quitar</button></div>
+  </article>`;
 }
 
 function handleEditorRoutineSelection(event) {
@@ -1172,6 +1290,17 @@ function handleRoutineEditorClick(event) {
     const name = values.name.trim();
     if (!name) {
       showToast("El ejercicio necesita un nombre.");
+      return;
+    }
+    if (isRoundExercise(routine.exercises[exerciseIndex])) {
+      const duration = clampNumber(values.duration, 1, 999, 30);
+      Object.assign(routine.exercises[exerciseIndex], {
+        name: name.slice(0, 80), setCount: clampNumber(values.setCount, 1, 12, 6),
+        targetMin: duration, targetMax: duration, defaultWeight: cleanInputWeight(values.defaultWeight)
+      });
+      saveState();
+      renderRoutines();
+      showToast("Ejercicio actualizado.");
       return;
     }
     const measure = values.measure === "seconds" ? "seconds" : "reps";
