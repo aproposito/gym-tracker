@@ -1,6 +1,8 @@
 import {
   STORAGE_KEY,
   LEGACY_STORAGE_KEYS,
+  acceptSecondSetAdjustment,
+  acceptSuggestedIncrease,
   cloneData,
   completeWorkoutSession,
   createId,
@@ -18,13 +20,18 @@ import {
   getSessionVolume,
   getSuggestedRoutineId,
   getWeeklyVolume,
+  isWarmupSet,
   normalizeHealthDays,
   normalizeName,
   normalizeReadinessPayload,
   normalizeState,
+  setExerciseEffort,
+  resumeExerciseProgression,
+  toggleExtraWarmup,
   todayKey,
+  toggleExerciseSkipped,
   updateReadinessCheckin
-} from "./domain.js?v=20";
+} from "./domain.js?v=21";
 import { isRoundExercise, currentRoundIndex, roundRemaining, toggleRoundTimer, completeRound, undoRound, editPendingRounds } from "./rounds.js";
 import {
   computeDailyReadiness,
@@ -456,12 +463,39 @@ function renderSession() {
 
 function sessionExerciseHtml(exercise) {
   if (isRoundExercise(exercise)) return roundExerciseHtml(exercise);
+  const skipButton = `<button class="text-button skip-toggle" type="button" data-exercise-action="skip">${exercise.skipped ? "Deshacer omitir" : "Omitir hoy"}</button>`;
+
+  if (exercise.skipped) {
+    return `
+      <article class="exercise-card exercise-skipped" data-session-exercise-id="${escapeAttribute(exercise.id)}">
+        <div class="exercise-header">
+          <div>
+            <h2>${escapeHtml(exercise.name)}</h2>
+            <p>Omitido hoy</p>
+          </div>
+          ${skipButton}
+        </div>
+      </article>`;
+  }
+
   const completed = exercise.sets.filter((set) => set.done).length;
   const unit = exercise.measure === "seconds" ? "seg" : "reps";
-  const first = exercise.sets[0];
+  const first = exercise.sets.find((set) => !isWarmupSet(set)) || exercise.sets[0];
   const range = first ? formatRange(first.targetMin, first.targetMax, unit) : "";
   const styleTag = exercise.progression?.style === "tricon" ? " · TRICON" : "";
   const hint = progressionHint(exercise.progression);
+  const effortControl = exercise.progression?.hasWarmup ? effortControlHtml(exercise) : "";
+  const mini = exercise.sets.find((set) => set.extraWarmup);
+  const canAddMini = exercise.progression?.hasWarmup && exercise.progression.style === "volumen"
+    && exercise.sets.filter((set) => !isWarmupSet(set)).length >= 2
+    && !exercise.sets.some((set) => !isWarmupSet(set) && set.done);
+  const miniButton = (mini ? !mini.done : canAddMini)
+    ? `<button class="text-button" type="button" data-exercise-action="mini">${mini ? "Quitar media serie" : "Añadir media serie fácil"}</button>` : "";
+  const resumeButton = exercise.progression?.progressionPaused
+    ? exercise.progressionResumed
+      ? '<small>Progresión reanudada para la próxima sesión</small>'
+      : '<button class="text-button" type="button" data-exercise-action="resume">Reanudar progresión la próxima sesión</button>'
+    : "";
   return `
     <article class="exercise-card" data-session-exercise-id="${escapeAttribute(exercise.id)}">
       <div class="exercise-header">
@@ -472,10 +506,42 @@ function sessionExerciseHtml(exercise) {
         <span class="exercise-progress">${completed}/${exercise.sets.length}</span>
       </div>
       ${hint ? `<p class="progression-hint ${escapeAttribute(hint.tone)}">${escapeHtml(hint.text)}</p>` : ""}
+      ${increaseActionHtml(exercise)}
       <div class="set-list">
         ${exercise.sets.map((set, index) => sessionSetHtml(exercise, set, index)).join("")}
       </div>
+      ${effortControl}
+      <div class="exercise-footer">${miniButton}${resumeButton}${skipButton}</div>
     </article>`;
+}
+
+/** Control compacto, de un toque, sobre cómo fueron las series de trabajo. No se asume nada si no se toca. */
+function effortControlHtml(exercise) {
+  const value = exercise.effort;
+  const option = (v, label) => `<button type="button" data-effort-value="${v}" class="${value === v ? "active" : ""}" aria-pressed="${value === v}">${label}</button>`;
+  return `
+    <fieldset class="choice-fieldset effort-fieldset">
+      <legend>Las series de trabajo</legend>
+      <div class="segmented-control">
+        ${option("margin", "Con margen (~2)")}
+        ${option("easy", "La segunda, floja")}
+      </div>
+    </fieldset>`;
+}
+
+/** Botón explícito para aceptar una subida o un ajuste de solo la segunda serie. Nunca se aplica solo. */
+function increaseActionHtml(exercise) {
+  const progression = exercise.progression;
+  if (!progression) return "";
+  if (progression.action === "increase") {
+    const to = formatNumber(Number(progression.suggestedWeight));
+    return `<button class="secondary-button full accept-increase" type="button" data-exercise-action="accept-increase">Aceptar subida a ${to} kg</button>`;
+  }
+  if (progression.offerSecondAdjust) {
+    const to = formatNumber(Number(progression.suggestedSecondWeight));
+    return `<button class="secondary-button full accept-increase" type="button" data-exercise-action="accept-second">Ajustar solo la segunda a ${to} kg</button>`;
+  }
+  return "";
 }
 
 function roundExerciseHtml(exercise) {
@@ -563,11 +629,12 @@ function sessionSetHtml(exercise, set, index) {
   const previous = previousParts.length
     ? `<small class="previous-weight">Anterior ${escapeHtml(previousParts.join(" · "))}</small>`
     : '<small class="previous-weight">Sin referencia anterior</small>';
+  const roleTag = isWarmupSet(set) ? `<small class="set-role">${set.extraWarmup ? "Aproximación breve" : "Aproximación · ritmo normal"}</small>` : "";
 
   return `
-    <div class="set-row ${isTime ? "time-row" : ""} ${set.done ? "done" : ""}" data-set-index="${index}">
+    <div class="set-row ${isTime ? "time-row" : ""} ${set.done ? "done" : ""} ${isWarmupSet(set) ? "warmup-row" : ""}" data-set-index="${index}">
       <span class="set-index">${index + 1}</span>
-      <div class="set-target">${escapeHtml(formatRange(set.targetMin, set.targetMax, unit))}${previous}</div>
+      <div class="set-target">${roleTag}${escapeHtml(formatRange(set.targetMin, set.targetMax, unit))}${previous}</div>
       <label class="reps-input" aria-label="${isTime ? "Segundos" : "Repeticiones"} de la serie ${index + 1}">
         <input type="number" inputmode="numeric" min="0" max="999" step="1" value="${escapeAttribute(set.reps ?? "")}" data-session-reps>
         <span>${unit}</span>
@@ -601,17 +668,23 @@ function progressionHint(progression) {
   if (progression.blockedByReadiness) {
     return { tone: "hold", text: "Rango completado, pero hoy no toca subir" };
   }
+  if (progression.reason === "progresion-pausada") {
+    return { tone: "hold", text: "Progresión en pausa. Puedes omitir el ejercicio." };
+  }
+  if (progression.reason === "falta-margen") {
+    return { tone: "hold", text: "Al tope, pero sin margen confirmado: no se da por hecho" };
+  }
   if (progression.reason === "faltan-sesiones-al-tope") {
     const faltan = progression.sessionsRemaining;
     return {
       tone: "hold",
       text: faltan === 1
-        ? "Una sesión más completa y subes peso"
-        : `${faltan} sesiones completas más y subes peso`
+        ? "Una sesión más con margen y subes peso"
+        : `${faltan} sesiones más con margen y subes peso`
     };
   }
   if (progression.style === "tricon") {
-    return { tone: "hold", text: `Completa las ${progression.repRange.min} en las tres series` };
+    return { tone: "hold", text: `Aproximación a ritmo normal y ${progression.repRange.min} en las dos series de trabajo` };
   }
   if (progression.stale) {
     return { tone: "hold", text: "Tres sesiones iguales: prueba a sumar una repetición" };
@@ -649,8 +722,35 @@ function handleSessionInput(event) {
 
 function handleSessionClick(event) {
   if (event.target.closest("[data-round-action]")) { handleRoundClick(event); return; }
+  if (!state.activeSession) return;
+
+  const effortButton = event.target.closest("[data-effort-value]");
+  if (effortButton) {
+    const exerciseId = effortButton.closest("[data-session-exercise-id]")?.dataset.sessionExerciseId;
+    const current = state.activeSession.exercises.find((item) => item.id === exerciseId)?.effort;
+    const value = effortButton.dataset.effortValue;
+    state = setExerciseEffort(state, exerciseId, current === value ? null : value);
+    saveState();
+    renderSession();
+    return;
+  }
+
+  const actionButton = event.target.closest("[data-exercise-action]");
+  if (actionButton) {
+    const exerciseId = actionButton.closest("[data-session-exercise-id]")?.dataset.sessionExerciseId;
+    const action = actionButton.dataset.exerciseAction;
+    if (action === "skip") state = toggleExerciseSkipped(state, exerciseId);
+    if (action === "accept-increase") state = acceptSuggestedIncrease(state, exerciseId);
+    if (action === "accept-second") state = acceptSecondSetAdjustment(state, exerciseId);
+    if (action === "mini") state = toggleExtraWarmup(state, exerciseId);
+    if (action === "resume") state = resumeExerciseProgression(state, exerciseId);
+    saveState();
+    renderSession();
+    return;
+  }
+
   const button = event.target.closest("[data-toggle-set]");
-  if (!button || !state.activeSession) return;
+  if (!button) return;
   const exerciseElement = button.closest("[data-session-exercise-id]");
   const setElement = button.closest("[data-set-index]");
   const exercise = state.activeSession.exercises.find((item) => item.id === exerciseElement?.dataset.sessionExerciseId);
@@ -999,7 +1099,7 @@ function historyExerciseHtml(exercise) {
             : exercise.measure === "seconds"
             ? done
             : `${set.weight || "--"} kg · ${done}`;
-          return `<span class="${set.done ? "done" : ""}">${index + 1}: ${escapeHtml(value)}</span>`;
+          return `<span class="${set.done ? "done" : ""}">${isWarmupSet(set) ? "Aprox." : index + 1}: ${escapeHtml(value)}</span>`;
         }).join("")}
       </div>
     </div>`;
@@ -1438,7 +1538,7 @@ function historyCsv() {
     const readiness = Number.isFinite(session.readiness?.score) ? session.readiness.score : "";
     for (const exercise of session.exercises || []) {
       exercise.sets.forEach((set, index) => {
-        if (!set.done) return;
+        if (!set.done || isWarmupSet(set)) return;
         const weight = Number(set.weight);
         const reps = Number(set.reps);
         const volume = exercise.measure === "seconds" || !Number.isFinite(weight) || !Number.isFinite(reps)

@@ -25,8 +25,8 @@ export const READINESS_BANDS = { green: 70, amber: 52 };
  * aumenta la carga.
  */
 export const EXERCISE_STYLES = {
-  tricon: { reps: 9, fixedReps: true, sessionsToIncrease: 3 },
-  volumen: { repsMin: 10, repsMax: 12, fixedReps: false, sessionsToIncrease: 2 }
+  tricon: { reps: 9, fixedReps: true, sessionsToIncrease: 4 },
+  volumen: { repsMin: 10, repsMax: 12, fixedReps: false, sessionsToIncrease: 3 }
 };
 
 export const TRICON_REPS = EXERCISE_STYLES.tricon.reps;
@@ -35,6 +35,42 @@ export const SESSIONS_BELOW_TO_DELOAD = 2;
 export const MAX_INCREASE_RATIO = 0.05;
 export const DELOAD_RATIO = 0.1;
 export const STALE_SESSIONS = 3;
+
+/**
+ * Serie de aproximación (la primera de cada ejercicio por repeticiones, salvo
+ * Farmer Walk y los medidos en segundos): cuenta para el seguimiento de la
+ * sesión, pero no para récords, progreso, volumen de trabajo ni como entrada
+ * de la progresión de carga.
+ */
+export const WARMUP_REPS = 8; // dentro del rango pactado 6-8
+export const WARMUP_WEIGHT_RATIO = 0.65; // dentro de 60-70 % del peso de trabajo
+
+/** Volumen: penúltima serie de trabajo, dentro de 90-95 % del objetivo. */
+export const SECOND_SET_WEIGHT_RATIO = 0.925;
+
+/** Aproximación intermedia opcional (no se añade por defecto). */
+export const APPROACH_REPS = 4; // dentro de 3-4 reps
+export const APPROACH_WEIGHT_RATIO = 0.775; // dentro de 75-80 %
+
+/** Pruebas seguidas con el mismo par de cargas antes de ofrecer tocar solo la segunda. */
+export const SECOND_SET_ADJUST_TRIALS = 3;
+
+/**
+ * Sin un umbral pactado explícitamente: un hueco de tres semanas o más entre
+ * sesiones del mismo ejercicio se trata como una pausa y reinicia cualquier
+ * racha, en vez de asumir que fue solo una semana ajetreada.
+ */
+export const PAUSE_GAP_DAYS = 21;
+
+/** 52 kg de partida para Press militar máquina, por debajo de su historial. */
+export const PRESS_MILITAR_START_KG = 52;
+
+/**
+ * Lo medido en segundos no adopta "nueva progresión": conserva el umbral de
+ * sesiones de antes de este cambio, independiente del de volumen por
+ * repeticiones (que sí ha subido a tres).
+ */
+export const LEGACY_SECONDS_SESSIONS_TO_INCREASE = 2;
 
 export function createDefaultState() {
   return {
@@ -47,7 +83,8 @@ export function createDefaultState() {
     settings: {
       restSeconds: 90,
       selectedRoutineId: "routine-a",
-      readinessEnabled: false
+      readinessEnabled: false,
+      startingLoadsRecalibrated: false
     }
   };
 }
@@ -80,9 +117,12 @@ export function normalizeState(value) {
     settings.selectedRoutineId = getSuggestedRoutineId({ routines, history });
   }
 
+  const recalibratedRoutines = applyStartingLoadRecalibration(routines, history, settings);
+  if (!settings.startingLoadsRecalibrated) settings.startingLoadsRecalibrated = true;
+
   return {
     schemaVersion: SCHEMA_VERSION,
-    routines,
+    routines: recalibratedRoutines,
     activeSession: value.activeSession ? normalizeActiveSession(value.activeSession, settings.restSeconds) : null,
     history,
     readiness: normalizeStoredReadiness(value.readiness),
@@ -119,9 +159,13 @@ export function migrateV2ToV3(previous) {
     settings.selectedRoutineId = getSuggestedRoutineId({ routines: finalRoutines, history });
   }
 
+  settings.startingLoadsRecalibrated = false;
+  const recalibratedRoutines = applyStartingLoadRecalibration(finalRoutines, history, settings);
+  settings.startingLoadsRecalibrated = true;
+
   return {
     schemaVersion: SCHEMA_VERSION,
-    routines: finalRoutines,
+    routines: recalibratedRoutines,
     activeSession: previous.activeSession
       ? normalizeActiveSession(previous.activeSession, settings.restSeconds)
       : null,
@@ -149,16 +193,19 @@ export function migrateLegacyState(legacy) {
   const settings = {
     restSeconds: clampInteger(legacy.restSeconds, 10, 600, 90),
     selectedRoutineId,
-    readinessEnabled: false
+    readinessEnabled: false,
+    startingLoadsRecalibrated: false
   };
   const activeLegacyRoutine = sourceRoutines.find((routine) => routine.id === selectedRoutineId);
   const hasProgress = activeLegacyRoutine?.exercises?.some((exercise) =>
     Array.isArray(exercise.sets) && exercise.sets.some((set) => Boolean(set.done))
   );
+  const recalibratedRoutines = applyStartingLoadRecalibration(routines, history, settings);
+  settings.startingLoadsRecalibrated = true;
 
   return {
     schemaVersion: SCHEMA_VERSION,
-    routines,
+    routines: recalibratedRoutines,
     activeSession: hasProgress
       ? legacyRoutineToSession(activeLegacyRoutine, settings.restSeconds)
       : null,
@@ -183,6 +230,7 @@ export function createWorkoutSession(state, routineId, options = {}) {
   const exercises = routine.exercises.map((exercise) => {
     const previousExercise = findSessionExercise(previousSession, exercise);
     const progression = getExerciseProgression(state.history, exercise, { readinessBand });
+    const setPlan = isRoundExercise(exercise) ? null : buildSetPlan(exercise, progression);
 
     return {
       id: idFactory(),
@@ -191,24 +239,28 @@ export function createWorkoutSession(state, routineId, options = {}) {
       measure: exercise.measure,
       ...(isRoundExercise(exercise) ? { format: "rounds", roundTimer: null } : {}),
       progression: isRoundExercise(exercise) ? null : progression,
+      effort: null,
+      skipped: false,
       sets: Array.from({ length: exercise.setCount }, (_, setIndex) => {
         const previousSet = isRoundExercise(exercise)
           ? previousExercise?.sets?.filter((set) => set.done)[setIndex]
-          : previousExercise?.sets?.[setIndex];
+          : previousExercise?.sets?.filter((set) => !set.extraWarmup)[setIndex];
         const previousWeight = cleanWeight(previousSet?.weight);
         const previousReps = toPositiveInteger(previousSet?.reps);
+        const plan = setPlan?.[setIndex];
         return {
-          targetMin: exercise.targetMin,
-          targetMax: exercise.targetMax,
-          target: exercise.targetMax,
+          targetMin: plan?.role === "warmup" ? plan.reps : exercise.targetMin,
+          targetMax: plan?.role === "warmup" ? plan.reps : exercise.targetMax,
+          target: plan?.role === "warmup" ? plan.reps : exercise.targetMax,
+          role: plan?.role || "work",
           weight: isRoundExercise(exercise)
             ? previousWeight || cleanWeight(exercise.defaultWeight)
             : exercise.measure === "reps"
-            ? progression.suggestedWeight || previousWeight || cleanWeight(exercise.defaultWeight)
+            ? plan?.weight || previousWeight || cleanWeight(exercise.defaultWeight)
             : "",
           previousWeight,
           previousReps,
-          reps: isRoundExercise(exercise) ? null : progression.suggestedReps,
+          reps: isRoundExercise(exercise) ? null : (plan?.reps ?? progression.suggestedReps),
           done: false,
           completedAt: null
         };
@@ -270,6 +322,89 @@ export function discardWorkoutSession(state) {
   };
 }
 
+/** Percepción explícita de las series de trabajo. Nunca se infiere. */
+export function setExerciseEffort(state, exerciseId, effort) {
+  const next = cloneData(state);
+  const exercise = next.activeSession?.exercises.find((item) => item.id === exerciseId);
+  if (!exercise) return state;
+  exercise.effort = effort === "margin" || effort === "easy" ? effort : null;
+  return next;
+}
+
+/** Omitir hoy un ejercicio: sus series, sin marcar, no cuentan ni como fallo ni como progresión. */
+export function toggleExerciseSkipped(state, exerciseId) {
+  const next = cloneData(state);
+  const exercise = next.activeSession?.exercises.find((item) => item.id === exerciseId);
+  if (!exercise) return state;
+  exercise.skipped = !exercise.skipped;
+  return next;
+}
+
+/** Inserta o quita la aproximación breve opcional sin tocar las series de trabajo. */
+export function toggleExtraWarmup(state, exerciseId) {
+  const next = cloneData(state);
+  const exercise = next.activeSession?.exercises.find((item) => item.id === exerciseId);
+  const base = exercise?.progression;
+  if (!base?.hasWarmup || base.style !== "volumen" || workSets(exercise).length < 2 || exercise.skipped) return state;
+  const index = exercise.sets.findIndex((set) => set.extraWarmup);
+  if (index >= 0) {
+    if (exercise.sets[index].done) return state;
+    exercise.sets.splice(index, 1);
+    return next;
+  }
+  if (workSets(exercise).some((set) => set.done)) return state;
+  const top = Number(workSets(exercise).at(-1)?.weight);
+  exercise.sets.splice(1, 0, {
+    role: "warmup", extraWarmup: true, weight: top > 0 ? roundToLoadableWeight(top * 0.78) : "",
+    targetMin: 3, targetMax: 4, target: 4, reps: 4, previousWeight: "", previousReps: null,
+    done: false, completedAt: null
+  });
+  return next;
+}
+
+/** Reanuda desde la próxima sesión; la sesión actual sigue marcada como pausada. */
+export function resumeExerciseProgression(state, exerciseId) {
+  const next = cloneData(state);
+  const active = next.activeSession;
+  const exercise = active?.exercises.find((item) => item.id === exerciseId);
+  const template = next.routines.find((routine) => routine.id === active?.routineId)?.exercises
+    .find((item) => item.id === exercise?.templateExerciseId);
+  if (!template?.progressionPaused) return state;
+  template.progressionPaused = false;
+  exercise.progressionResumed = true;
+  return next;
+}
+
+/**
+ * Aplica a mano la subida sugerida a las series de trabajo pendientes. Nunca
+ * ocurre sola: hace falta este paso explícito aunque la racha ya la proponga.
+ */
+export function acceptSuggestedIncrease(state, exerciseId) {
+  const next = cloneData(state);
+  const exercise = next.activeSession?.exercises.find((item) => item.id === exerciseId);
+  const progression = exercise?.progression;
+  if (!exercise || !progression || progression.action !== "increase") return state;
+  const topWeight = progression.suggestedWeight;
+  const secondWeight = progression.suggestedSecondWeight ?? progression.secondWeight;
+  const secondIndex = exercise.sets.length - 2;
+  exercise.sets.forEach((set, index) => {
+    if (isWarmupSet(set) || set.done) return;
+    set.weight = secondWeight != null && index === secondIndex ? secondWeight : topWeight;
+  });
+  return next;
+}
+
+/** Ajuste de 1 kg solo en la penúltima serie de trabajo, sin tocar el objetivo. */
+export function acceptSecondSetAdjustment(state, exerciseId) {
+  const next = cloneData(state);
+  const exercise = next.activeSession?.exercises.find((item) => item.id === exerciseId);
+  const progression = exercise?.progression;
+  if (!exercise || !progression?.offerSecondAdjust) return state;
+  const target = exercise.sets[exercise.sets.length - 2];
+  if (target && !target.done) target.weight = progression.suggestedSecondWeight;
+  return next;
+}
+
 // ─── Progresión ──────────────────────────────────────────────────────────────
 
 export function defaultIncrement(exercise) {
@@ -282,7 +417,9 @@ export function getSessionVolume(session) {
   for (const exercise of session?.exercises || []) {
     if (exercise.measure === "seconds") continue;
     for (const set of exercise.sets || []) {
-      if (!set.done) continue;
+      // La serie de aproximación cuenta para el seguimiento de la sesión,
+      // pero no como volumen de trabajo.
+      if (!set.done || isWarmupSet(set)) continue;
       const weight = Number(set.weight);
       const reps = toPositiveInteger(set.reps);
       if (Number.isFinite(weight) && weight > 0 && reps) volume += weight * reps;
@@ -302,9 +439,31 @@ export function getExerciseProgression(history, exercise, options = {}) {
   const sessionsToIncrease = EXERCISE_STYLES[style].sessionsToIncrease;
   const sessions = sessionsForExercise(history, template);
   const measure = template.measure;
-  const latest = sessions.at(-1) || null;
-  const latestWeight = latest ? cleanWeight(heaviestCompletedWeight(latest)) : "";
-  const currentWeight = latestWeight || cleanWeight(template.defaultWeight);
+  // Aproximación: solo en ejercicios por repeticiones con al menos dos series.
+  // Farmer Walk no llega aquí (se resuelve aparte, por rondas) y lo medido en
+  // segundos queda fuera a propósito, con el protocolo de siempre.
+  const hasWarmup = measure === "reps" && template.setCount >= 2;
+  const latest = [...sessions].reverse().find((entry) => !entry.exercise.skipped && workSets(entry.exercise).some((set) => set.done)) || null;
+  // La última sesión completa de verdad manda sobre un intento más reciente
+  // pero a medias: una serie suelta a más peso no debe inflar la sugerencia.
+  const lastFullSession = [...sessions].reverse().find((entry) => sessionIsFullyComplete(entry)) || null;
+  const weightSource = lastFullSession || latest;
+  const latestWeight = weightSource ? cleanWeight(heaviestCompletedWeight(weightSource)) : "";
+  let currentWeight = latestWeight || cleanWeight(template.defaultWeight);
+
+  // Recalibración puntual de punto de partida (una sola vez, ver
+  // applyStartingLoadRecalibration): solo mientras el historial sea legado
+  // (sin ninguna serie de aproximación etiquetada). En cuanto existe una
+  // sesión ya con el protocolo nuevo, manda su carga -incluida una subida ya
+  // aceptada-, sin volver nunca más al punto de partida.
+  const hasNewProtocolHistory = sessions.some((entry) => !entry.exercise.skipped && sessionIsFullyComplete(entry) && entry.exercise.sets.some(isWarmupSet));
+  if (measure === "reps" && template.recalibratedStartWeight != null && !hasNewProtocolHistory) {
+    const recalibrated = Number(template.recalibratedStartWeight);
+    const current = Number(currentWeight);
+    if (Number.isFinite(recalibrated) && (!Number.isFinite(current) || recalibrated < current)) {
+      currentWeight = String(recalibrated);
+    }
+  }
 
   const base = {
     exerciseKey: key,
@@ -314,14 +473,49 @@ export function getExerciseProgression(history, exercise, options = {}) {
     measure,
     currentWeight,
     suggestedWeight: currentWeight,
+    prefillWeight: currentWeight,
     suggestedReps: template.targetMin,
     action: "hold",
     reason: "sin-historial",
     sessionsAtTop: 0,
     sessionsBelowMin: 0,
     stale: false,
-    blockedByReadiness: false
+    blockedByReadiness: false,
+    hasWarmup,
+    warmupReps: hasWarmup ? WARMUP_REPS : null,
+    // Sin peso de referencia todavía (primera vez, sin historial ni peso por
+    // defecto) se deja en blanco para que la cadena de reserva habitual
+    // (peso anterior en ese hueco, o el de la plantilla) decida, en vez de
+    // proponer una aproximación a "0 kg".
+    warmupWeight: hasWarmup && Number(currentWeight) > 0
+      ? roundToLoadableWeight(Number(currentWeight) * WARMUP_WEIGHT_RATIO)
+      : null,
+    secondWeight: null,
+    prefillSecondWeight: null,
+    marginStreak: 0,
+    secondSetTrials: 0,
+    offerSecondAdjust: false,
+    suggestedSecondWeight: null,
+    sessionsRemaining: sessionsToIncrease,
+    progressionPaused: Boolean(template.progressionPaused)
   };
+
+  // Volumen con al menos tres series: penúltima serie de trabajo al 90-95 %
+  // del objetivo. Se parte de lo realmente usado la última vez que se
+  // completó todo, y solo si no hay historial se recurre a la fórmula.
+  if (style === "volumen" && hasWarmup && template.setCount >= 3) {
+    const secondFromHistory = weightSource?.exercise.sets.some(isWarmupSet) ? secondWorkSetWeight(weightSource) : null;
+    const topOfSource = weightSource ? Number(heaviestCompletedWeight(weightSource)) : NaN;
+    // Con historial legado (series de trabajo todas al mismo peso) no hay una
+    // "segunda" real que heredar: se recurre a la fórmula en vez de repetir
+    // el peso del objetivo.
+    if (secondFromHistory != null && Number(secondFromHistory) < topOfSource) {
+      base.secondWeight = String(secondFromHistory);
+    } else if (Number(currentWeight) > 0) {
+      base.secondWeight = roundToLoadableWeight(Number(currentWeight) * SECOND_SET_WEIGHT_RATIO);
+    }
+    base.prefillSecondWeight = base.secondWeight;
+  }
 
   if (!sessions.length) return base;
 
@@ -340,17 +534,95 @@ export function getExerciseProgression(history, exercise, options = {}) {
   );
   base.stale = isStale(sessions, template);
 
+  // Lo medido en segundos (incluida la plancha) no adopta ni aproximación ni
+  // el nuevo criterio de margen: sigue exactamente el protocolo de siempre.
+  if (measure !== "reps") {
+    return legacySecondsDecision(base, sessionsAtTop, sessionsBelowMin, currentWeight, template, options);
+  }
+
+  if (base.progressionPaused) {
+    base.action = "hold";
+    base.reason = "progresion-pausada";
+    return base;
+  }
+
   if (sessionsBelowMin >= SESSIONS_BELOW_TO_DELOAD) {
     base.action = "deload";
     base.reason = "por-debajo-del-rango";
     base.suggestedReps = template.targetMin;
-    if (measure === "reps") {
-      base.suggestedWeight = roundToLoadableWeight(Number(currentWeight) * (1 - DELOAD_RATIO));
+    base.suggestedWeight = roundToLoadableWeight(Number(currentWeight) * (1 - DELOAD_RATIO));
+    base.prefillWeight = base.suggestedWeight;
+    if (base.secondWeight != null) {
+      base.prefillSecondWeight = roundToLoadableWeight(Number(base.secondWeight) * (1 - DELOAD_RATIO));
     }
     return base;
   }
 
-  if (sessionsAtTop >= sessionsToIncrease) {
+  // El +1 kg ya no depende solo de llegar al tope del rango: hace falta,
+  // además, margen confirmado, la misma carga sesión tras sesión y sin
+  // huecos largos de por medio. Si no se registra margen, no se da por hecho.
+  base.marginStreak = marginStreakLength(sessions, template);
+  base.sessionsRemaining = Math.max(0, sessionsToIncrease - base.marginStreak);
+
+  if (base.marginStreak >= sessionsToIncrease) {
+    if (options.readinessBand === "red") {
+      base.action = "hold";
+      base.reason = "readiness-rojo";
+      base.blockedByReadiness = true;
+      base.suggestedReps = template.targetMax;
+      return base;
+    }
+    const nextWeight = increasedWeight(currentWeight, template);
+    if (Number(nextWeight) > Number(currentWeight)) {
+      base.action = "increase";
+      base.reason = style === "tricon" ? "sesiones-completadas" : "rango-completado";
+      base.suggestedWeight = nextWeight;
+      base.suggestedReps = template.targetMin;
+      // No se preselecciona la subida: la serie arranca en el peso actual y
+      // hace falta aceptar la sugerencia de forma explícita.
+      base.prefillWeight = currentWeight;
+      if (base.secondWeight != null) {
+        base.suggestedSecondWeight = roundToLoadableWeight(Number(nextWeight) * SECOND_SET_WEIGHT_RATIO);
+      }
+      return base;
+    }
+  }
+
+  // Volumen: si la segunda serie de trabajo queda sistemáticamente floja con
+  // la misma pareja de cargas, se puede ofrecer tocar solo esa, de 1 en 1,
+  // sin mover el objetivo a la vez.
+  if (style === "volumen" && base.secondWeight != null) {
+    base.secondSetTrials = secondSetLooseStreak(sessions, template);
+    if (base.secondSetTrials >= SECOND_SET_ADJUST_TRIALS) {
+      base.offerSecondAdjust = true;
+      base.suggestedSecondWeight = String(Number(base.secondWeight) + 1);
+    }
+  }
+
+  base.action = "hold";
+  if (sessionsAtTop > 0 && base.marginStreak === 0) {
+    // Al tope del rango, pero sin margen confirmado, con la carga cambiada o
+    // tras un hueco largo: no cuenta como si ya fuera camino de subir.
+    base.reason = "falta-margen";
+  } else if (style === "tricon") {
+    base.reason = sessionsAtTop > 0 ? "faltan-sesiones-al-tope" : "completa-las-nueve";
+  } else {
+    base.reason = sessionsAtTop > 0 ? "faltan-sesiones-al-tope" : "progresando-en-repeticiones";
+  }
+  return base;
+}
+
+/** El protocolo anterior, sin tocar: lo medido en segundos no cambia. */
+function legacySecondsDecision(base, sessionsAtTop, sessionsBelowMin, currentWeight, template, options) {
+  base.sessionsToIncrease = LEGACY_SECONDS_SESSIONS_TO_INCREASE;
+  if (sessionsBelowMin >= SESSIONS_BELOW_TO_DELOAD) {
+    base.action = "deload";
+    base.reason = "por-debajo-del-rango";
+    base.suggestedReps = template.targetMin;
+    return base;
+  }
+
+  if (sessionsAtTop >= base.sessionsToIncrease) {
     if (options.readinessBand === "red") {
       base.action = "hold";
       base.reason = "readiness-rojo";
@@ -359,40 +631,47 @@ export function getExerciseProgression(history, exercise, options = {}) {
       return base;
     }
     base.action = "increase";
-    base.reason = style === "tricon" ? "sesiones-completadas" : "rango-completado";
-    // En volumen se vuelve al mínimo del rango; en TRICON las reps no cambian.
-    base.suggestedReps = template.targetMin;
-    base.suggestedWeight = measure === "reps"
-      ? increasedWeight(currentWeight, template)
-      : currentWeight;
-    if (measure === "reps" && Number(base.suggestedWeight) <= Number(currentWeight)) {
-      base.action = "hold";
-    }
-    if (measure === "seconds") {
-      base.repRange = {
-        min: template.targetMin + template.increment,
-        max: template.targetMax + template.increment
-      };
-      base.suggestedReps = base.repRange.min;
-    }
+    base.reason = "rango-completado";
+    base.suggestedWeight = currentWeight;
+    base.prefillWeight = currentWeight;
+    base.repRange = {
+      min: template.targetMin + template.increment,
+      max: template.targetMax + template.increment
+    };
+    base.suggestedReps = base.repRange.min;
     return base;
   }
 
   base.action = "hold";
-  if (style === "tricon") {
-    base.reason = sessionsAtTop > 0 ? "faltan-sesiones-al-tope" : "completa-las-nueve";
-  } else {
-    base.reason = sessionsAtTop > 0 ? "faltan-sesiones-al-tope" : "progresando-en-repeticiones";
-  }
-  base.sessionsRemaining = Math.max(0, sessionsToIncrease - sessionsAtTop);
+  base.reason = sessionsAtTop > 0 ? "faltan-sesiones-al-tope" : "progresando-en-repeticiones";
+  base.sessionsRemaining = Math.max(0, base.sessionsToIncrease - sessionsAtTop);
   return base;
+}
+
+/**
+ * Reparte rol, repeticiones y peso por serie para la nueva sesión. Solo los
+ * ejercicios por repeticiones llevan aproximación; Farmer Walk (rondas aparte)
+ * y lo medido en segundos mantienen el peso y las repeticiones uniformes de
+ * siempre en todas las series.
+ */
+function buildSetPlan(exercise, progression) {
+  const setCount = exercise.setCount;
+  const uniform = () => ({ role: "work", reps: progression.suggestedReps, weight: progression.prefillWeight });
+  const plan = Array.from({ length: setCount }, uniform);
+  if (!progression.hasWarmup || setCount < 2) return plan;
+
+  plan[0] = { role: "warmup", reps: progression.warmupReps, weight: progression.warmupWeight };
+  if (progression.style === "volumen" && progression.secondWeight != null && setCount >= 3) {
+    plan[setCount - 2] = { role: "work", reps: progression.suggestedReps, weight: progression.prefillSecondWeight };
+  }
+  return plan;
 }
 
 function increasedWeight(currentWeight, template) {
   const current = Number(currentWeight);
   if (!Number.isFinite(current) || current <= 0) return currentWeight;
   // Nunca más de un 5 % de golpe, por muy grande que sea el incremento nominal.
-  const step = Math.min(template.increment, current * MAX_INCREASE_RATIO);
+  const step = Math.min(1, template.increment, current * MAX_INCREASE_RATIO);
   const next = Math.floor(current + Math.max(step, 0));
   return next > current ? String(next) : currentWeight;
 }
@@ -407,23 +686,37 @@ function sessionsForExercise(history, template) {
       return exercise ? { session, exercise } : null;
     })
     .filter(Boolean)
-    .filter(({ exercise }) => (exercise.sets || []).some((set) => set.done));
+    .filter(({ exercise }) => (exercise.sets || []).some((set) => set.done) || (template.measure === "reps" && (exercise.skipped || exercise.progression?.hasWarmup)));
 }
 
 /**
- * "top"     todas las series completadas llegaron al tope del rango
- * "below"   alguna serie completada se quedó por debajo del mínimo
- * "inside"  dentro del rango, o repeticiones desconocidas
+ * Las series de trabajo son todas menos la de aproximación. El historial
+ * anterior a este cambio no tiene el campo `role`: ahí todas cuentan como
+ * trabajo, igual que antes, así que no cambia nada retroactivamente.
+ */
+function workSets(exercise) {
+  return (exercise.sets || []).filter((set) => (set.role || "work") !== "warmup");
+}
+
+export function isWarmupSet(set) {
+  return set?.role === "warmup";
+}
+
+/**
+ * "top"     todas las series de trabajo completadas llegaron al tope del rango
+ * "below"   alguna serie de trabajo completada se quedó por debajo del mínimo
+ * "inside"  dentro del rango, incompleta, o repeticiones desconocidas
  */
 function sessionOutcome({ exercise }, template) {
-  const done = (exercise.sets || []).filter((set) => set.done);
+  const sets = workSets(exercise);
+  const done = sets.filter((set) => set.done);
   if (!done.length) return "inside";
 
   const values = done.map((set) => repsForSet(set, exercise.measure || template.measure));
   // El historial migrado desde V2 no registró repeticiones: no se puede afirmar
   // que se completara el rango, así que no cuenta para subir peso.
   if (values.some((value) => value === null)) return "inside";
-  if (done.length < template.setCount) return "inside";
+  if (done.length < sets.length) return "inside";
 
   if (values.every((value) => value >= template.targetMax)) return "top";
   if (values.some((value) => value < template.targetMin)) return "below";
@@ -438,7 +731,7 @@ function repsForSet(set, measure) {
 }
 
 function bestCompletedReps(entry, measure) {
-  const values = (entry.exercise.sets || [])
+  const values = workSets(entry.exercise)
     .filter((set) => set.done)
     .map((set) => repsForSet(set, measure))
     .filter((value) => value !== null);
@@ -446,11 +739,101 @@ function bestCompletedReps(entry, measure) {
 }
 
 function heaviestCompletedWeight(entry) {
-  const values = (entry.exercise.sets || [])
+  const values = workSets(entry.exercise)
     .filter((set) => set.done)
     .map((set) => Number(set.weight))
     .filter((value) => Number.isFinite(value) && value > 0);
   return values.length ? Math.max(...values) : "";
+}
+
+/** El menor peso entre las series de trabajo completadas: la "segunda". */
+function secondWorkSetWeight(entry) {
+  const values = workSets(entry.exercise)
+    .filter((set) => set.done)
+    .map((set) => Number(set.weight))
+    .filter((value) => Number.isFinite(value) && value > 0);
+  if (values.length < 2) return null;
+  return Math.min(...values);
+}
+
+/** Todas las series de trabajo de la sesión, completadas: nada a medias. */
+function sessionIsFullyComplete(entry) {
+  if (entry.exercise.skipped) return false;
+  const sets = workSets(entry.exercise);
+  return sets.length > 0 && sets.every((set) => set.done);
+}
+
+/**
+ * "easy" (la segunda quedó claramente holgada) es una señal distinta, nunca
+ * suma a esta racha: por pacto explícito, ese caso ofrece tocar solo la
+ * segunda serie y nunca sube el objetivo a la vez.
+ */
+function sessionHasMargin(entry) {
+  return entry.exercise.effort === "margin";
+}
+
+function sessionLooksLoose(entry) {
+  return entry.exercise.effort === "easy";
+}
+
+function daysBetween(a, b) {
+  return Math.abs(a - b) / 86400000;
+}
+
+/**
+ * Sesiones consecutivas (sin huecos largos) con la sesión de trabajo completa,
+ * al tope del rango, con la misma carga y con margen confirmado. Una sesión
+ * parcial, sin margen, con la carga cambiada o tras una pausa larga corta la
+ * racha en seco.
+ */
+function marginStreakLength(sessions, template) {
+  let count = 0;
+  let previousWeight = null;
+  let previousLoads = null;
+  let previousTime = null;
+  for (let index = sessions.length - 1; index >= 0; index -= 1) {
+    const entry = sessions[index];
+    if (!sessionIsFullyComplete(entry) || entry.exercise.progression?.progressionPaused) break;
+    if (sessionOutcome(entry, template) !== "top") break;
+    if (!sessionHasMargin(entry)) break;
+    const weight = Number(heaviestCompletedWeight(entry));
+    if (!Number.isFinite(weight)) break;
+    if (previousWeight !== null && weight !== previousWeight) break;
+    const loads = workSets(entry.exercise).map((set) => Number(set.weight));
+    if (template.style === "tricon" && loads.some((load) => load !== weight)) break;
+    const loadKey = loads.join("|");
+    if (previousLoads !== null && loadKey !== previousLoads) break;
+    previousLoads = loadKey;
+    const time = sessionTime(entry.session);
+    if (previousTime !== null && daysBetween(previousTime, time) > PAUSE_GAP_DAYS) break;
+    count += 1;
+    previousWeight = weight;
+    previousTime = time;
+  }
+  return count;
+}
+
+/** Mismo criterio, pero para la racha de "segunda floja" con el mismo par de cargas. */
+function secondSetLooseStreak(sessions, template) {
+  let count = 0;
+  let previousPair = null;
+  let previousTime = null;
+  for (let index = sessions.length - 1; index >= 0; index -= 1) {
+    const entry = sessions[index];
+    if (!sessionIsFullyComplete(entry) || entry.exercise.progression?.progressionPaused) break;
+    if (!sessionLooksLoose(entry)) break;
+    const top = heaviestCompletedWeight(entry);
+    const second = secondWorkSetWeight(entry);
+    if (top === "" || second === null) break;
+    const pairKey = `${second}|${top}`;
+    if (previousPair !== null && pairKey !== previousPair) break;
+    const time = sessionTime(entry.session);
+    if (previousTime !== null && daysBetween(previousTime, time) > PAUSE_GAP_DAYS) break;
+    count += 1;
+    previousPair = pairKey;
+    previousTime = time;
+  }
+  return count;
 }
 
 function trailingCount(outcomes, predicate) {
@@ -471,6 +854,69 @@ function isStale(sessions, template) {
     return `${weight}|${reps}`;
   });
   return signatures.every((signature) => signature === signatures[0]);
+}
+
+function foldAccents(value) {
+  return String(value || "").normalize("NFD").replace(/\p{Mn}/gu, "");
+}
+
+/**
+ * Ajuste puntual de punto de partida, pactado una sola vez: no toca récords
+ * ni historial, solo baja ligeramente la sugerencia inicial de carga de unos
+ * pocos ejercicios con mucho recorrido ya hecho (coincidencia por nombre, sin
+ * identificadores privados). Se aplica una única vez -bandera en ajustes- y
+ * queda como un suelo editable, no un valor fijo para siempre.
+ */
+const STARTING_LOAD_MATCHERS = [
+  { test: (name) => name.includes("extension rodilla") || name.includes("extension de rodilla"), deltaKg: -2 },
+  { test: (name) => !name.includes("militar") && (name === "press maquina" || (name.includes("press") && name.includes("horizontal"))), deltaKg: -2 },
+  { test: (name) => name === "remo" || name.includes("remo maquina"), deltaKg: -2 },
+  { test: (name) => name.includes("jalon"), deltaKg: -2 },
+  { test: (name) => name.includes("press") && name.includes("militar"), absoluteKg: PRESS_MILITAR_START_KG, pause: true }
+];
+
+function applyStartingLoadRecalibration(routines, history, settings) {
+  if (settings.startingLoadsRecalibrated) return routines;
+  return routines.map((routine) => ({
+    ...routine,
+    exercises: routine.exercises.map((exercise) => {
+      if (exercise.startingAdjustmentApplied || exercise.measure !== "reps") {
+        return { ...exercise, startingAdjustmentApplied: true };
+      }
+      const name = foldAccents(normalizeName(exercise.name));
+      const matcher = STARTING_LOAD_MATCHERS.find((item) => item.test(name));
+      if (!matcher) return { ...exercise, startingAdjustmentApplied: true };
+
+      // La base es la última carga registrada, completa o no: una sesión de
+      // solo dos series sigue siendo la referencia más reciente del usuario.
+      const sessions = sessionsForExercise(history, exercise);
+      const last = [...sessions].reverse().find((entry) => !entry.exercise.skipped && heaviestCompletedWeight(entry));
+      const historical = last ? Number(heaviestCompletedWeight(last)) : NaN;
+      // Number("") es 0, no NaN: hay que comprobar la cadena antes de convertir,
+      // o un ejercicio sin historial ni peso por defecto se recalibraría a partir
+      // de una base de 0 (y acabaría con una sugerencia absurda de 1 kg).
+      const defaultWeightText = cleanWeight(exercise.defaultWeight);
+      const base = Number.isFinite(historical)
+        ? historical
+        : defaultWeightText
+          ? Number(defaultWeightText)
+          : NaN;
+
+      if (matcher.absoluteKg === undefined && !Number.isFinite(base)) {
+        return { ...exercise, startingAdjustmentApplied: true };
+      }
+      const recalibrated = matcher.absoluteKg !== undefined
+        ? matcher.absoluteKg
+        : Math.max(1, Math.round(base + matcher.deltaKg));
+
+      return {
+        ...exercise,
+        startingAdjustmentApplied: true,
+        recalibratedStartWeight: String(recalibrated),
+        ...(matcher.pause ? { progressionPaused: true } : {})
+      };
+    })
+  }));
 }
 
 // ─── Consultas ───────────────────────────────────────────────────────────────
@@ -505,6 +951,9 @@ export function getLatestSession(history) {
 export function getSessionTotals(session) {
   return (session?.exercises || []).reduce(
     (totals, exercise) => {
+      // Un ejercicio omitido para hoy no cuenta en el total: si contara, la
+      // sesión nunca llegaría al 100 % aunque se haya decidido no hacerlo.
+      if (exercise.skipped) return totals;
       totals.total += exercise.sets.length;
       totals.done += exercise.sets.filter((set) => set.done).length;
       return totals;
@@ -520,7 +969,8 @@ export function getPersonalRecords(history) {
     for (const exercise of session.exercises || []) {
       const key = exercise.templateExerciseId || normalizeName(exercise.name);
       for (const set of exercise.sets || []) {
-        if (!set.done) continue;
+        // La serie de aproximación no cuenta como récord.
+        if (!set.done || isWarmupSet(set)) continue;
         const value = exercise.measure === "seconds"
           ? Number(repsForSet(set, "seconds"))
           : Number(set.weight);
@@ -556,7 +1006,8 @@ export function getExerciseProgress(history, exerciseKey) {
     if (!exercise) continue;
 
     const values = exercise.sets
-      .filter((set) => set.done)
+      // La serie de aproximación no cuenta para la gráfica de progreso.
+      .filter((set) => set.done && !isWarmupSet(set))
       .map((set) => exercise.measure === "seconds" ? Number(repsForSet(set, "seconds")) : Number(set.weight))
       .filter((value) => Number.isFinite(value) && value > 0);
     if (!values.length) continue;
@@ -834,6 +1285,7 @@ function normalizeTemplateExercise(exercise, index = 0) {
   const defaultWeight = cleanWeight(
     exercise.defaultWeight ?? legacySets.find((set) => cleanWeight(set.weight))?.weight
   );
+  const recalibrated = cleanWeight(exercise.recalibratedStartWeight);
   const draft = {
     id: exercise.id || `exercise-${index + 1}-${createId()}`,
     name: String(exercise.name || "Ejercicio sin nombre").trim(),
@@ -843,6 +1295,11 @@ function normalizeTemplateExercise(exercise, index = 0) {
     targetMax,
     measure,
     defaultWeight,
+    // Recalibración puntual del punto de partida y pausa de progresión:
+    // conservadas tal cual entre normalizaciones, nunca recalculadas aquí.
+    startingAdjustmentApplied: Boolean(exercise.startingAdjustmentApplied),
+    recalibratedStartWeight: recalibrated || null,
+    progressionPaused: Boolean(exercise.progressionPaused),
     ...(isRoundExercise(exercise) ? { format: "rounds", targetMax: targetMin } : {})
   };
   const increment = Number(exercise.increment);
@@ -895,6 +1352,11 @@ function normalizeSessionExercise(exercise, index = 0) {
     name: String(exercise.name || "Ejercicio sin nombre").trim(),
     measure,
     progression: exercise.progression || null,
+    ...(exercise.progressionResumed ? { progressionResumed: true } : {}),
+    // Juicio explícito del usuario sobre las series de trabajo: nunca se
+    // asume. null si no se ha registrado nada.
+    effort: exercise.effort === "margin" || exercise.effort === "easy" ? exercise.effort : null,
+    skipped: Boolean(exercise.skipped),
     ...(isRoundExercise(exercise) ? {
       format: "rounds",
       roundTimer: exercise.roundTimer && Number.isInteger(exercise.roundTimer.index)
@@ -918,6 +1380,10 @@ function normalizeSessionExercise(exercise, index = 0) {
         targetMin: min,
         targetMax: max,
         target: max,
+        // Sin este campo (historial previo a este cambio) la serie cuenta
+        // como de trabajo, igual que siempre.
+        role: set.role === "warmup" ? "warmup" : "work",
+        ...(set.role === "warmup" && set.extraWarmup ? { extraWarmup: true } : {}),
         weight: cleanWeight(set.weight),
         previousWeight: cleanWeight(set.previousWeight),
         previousReps: toPositiveInteger(set.previousReps),

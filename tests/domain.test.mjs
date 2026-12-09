@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 
 import {
   SCHEMA_VERSION,
+  acceptSuggestedIncrease,
   completeWorkoutSession,
   createDefaultState,
   createWorkoutSession,
@@ -12,7 +13,9 @@ import {
   getSuggestedRoutineId,
   normalizeReadinessPayload,
   normalizeState,
+  setExerciseEffort,
   todayKey,
+  toggleExerciseSkipped,
   updateReadinessCheckin
 } from "../domain.js";
 
@@ -149,11 +152,12 @@ test("solo las series completadas producen récords y puntos de progreso", () =>
   let state = createDefaultState();
   state.routines[0].exercises.push({ id: "a-plank", name: "Plancha de prueba", setCount: 2, measure: "seconds", targetMin: 60, targetMax: 60 });
   state = createWorkoutSession(state, "routine-a", { idFactory: idFactory() });
+  // sets[0] es la serie de aproximación: se deja sin marcar a propósito.
   const row = state.activeSession.exercises[0];
-  row.sets[0].weight = "45";
-  row.sets[0].done = true;
-  row.sets[1].weight = "100";
-  row.sets[1].done = false;
+  row.sets[1].weight = "45";
+  row.sets[1].done = true;
+  row.sets[2].weight = "100";
+  row.sets[2].done = false;
   const plank = state.activeSession.exercises.find((exercise) => exercise.templateExerciseId === "a-plank");
   plank.sets[0].done = true;
   state = completeWorkoutSession(state);
@@ -252,4 +256,72 @@ test("el historial migrado no inventa repeticiones", () => {
 
   const migrated = normalizeState(v2);
   assert.equal(migrated.history[0].exercises[0].sets[0].reps, null);
+});
+
+// ─── Entrada sintética de principio a fin, con "recarga" simulada ─────────────
+
+test("una sesión completa con datos sintéticos sobrevive a guardar y recargar", () => {
+  // Simula exactamente lo que hace la app: serializar a JSON (localStorage) y
+  // volver a leerlo con normalizeState, como ocurriría al recargar la página.
+  const reload = (value) => normalizeState(JSON.parse(JSON.stringify(value)));
+
+  let state = reload(createDefaultState());
+  state = createWorkoutSession(state, "routine-a");
+
+  const remo = state.activeSession.exercises[0]; // TRICON
+  remo.sets[0].weight = "20"; remo.sets[0].reps = 8; remo.sets[0].done = true; // aproximación
+  remo.sets[1].weight = "40"; remo.sets[1].reps = 9; remo.sets[1].done = true;
+  remo.sets[2].weight = "40"; remo.sets[2].reps = 9; remo.sets[2].done = true;
+  state = setExerciseEffort(state, remo.id, "margin");
+
+  const hipThrust = state.activeSession.exercises[1]; // volumen
+  hipThrust.sets.forEach((set) => { set.reps = set.targetMax; set.weight = "50"; set.done = true; });
+
+  const pressMaquina = state.activeSession.exercises[2];
+  state = toggleExerciseSkipped(state, pressMaquina.id);
+
+  state = completeWorkoutSession(state);
+  state = reload(state); // "recarga": todo debe sobrevivir tal cual
+
+  const saved = state.history[0];
+  assert.equal(saved.exercises[0].sets[0].role, "warmup");
+  assert.equal(saved.exercises[0].sets[1].role, "work");
+  assert.equal(saved.exercises[0].effort, "margin");
+  assert.equal(saved.exercises[2].skipped, true);
+  assert.equal(saved.exercises[2].sets.every((set) => !set.done), true);
+
+  // La sesión activa en curso también sobrevive a una recarga.
+  state = createWorkoutSession(state, "routine-b");
+  state = reload(state);
+  assert.equal(state.activeSession.routineId, "routine-b");
+});
+
+test("aceptar una subida persiste tras recargar y no se repite sola", () => {
+  const reload = (value) => normalizeState(JSON.parse(JSON.stringify(value)));
+  let state = reload(createDefaultState());
+  state.settings.startingLoadsRecalibrated = true;
+
+  for (let i = 0; i < 4; i += 1) {
+    state = createWorkoutSession(state, "routine-a");
+    const remo = state.activeSession.exercises[0];
+    remo.sets.forEach((set, index) => {
+      set.weight = index === 0 ? "26" : "40";
+      set.reps = index === 0 ? 8 : 9;
+      set.done = true;
+    });
+    state = setExerciseEffort(state, remo.id, "margin");
+    state = completeWorkoutSession(state);
+    state = reload(state);
+  }
+
+  state = createWorkoutSession(state, "routine-a");
+  const remo = state.activeSession.exercises[0];
+  assert.equal(remo.progression.action, "increase");
+  // Sin aceptar, el peso sigue en 40: no se preselecciona la subida.
+  assert.equal(remo.sets[1].weight, "40");
+
+  state = acceptSuggestedIncrease(state, remo.id);
+  state = reload(state);
+  const afterReload = state.activeSession.exercises.find((item) => item.templateExerciseId === remo.templateExerciseId);
+  assert.equal(afterReload.sets[1].weight, "41");
 });

@@ -1428,3 +1428,54 @@ body.session-active .app-toast {
   margin-top: 10px;
   text-align: center;
 }
+
+/* ── Aproximación, margen y pausa de progresión ──────────────────────────── */
+
+.set-row.warmup-row {
+  opacity: 0.86;
+}
+
+.set-role {
+  display: block;
+  margin-bottom: 1px;
+  color: var(--muted);
+  font-size: 0.68rem;
+  font-weight: 760;
+  text-transform: uppercase;
+  letter-spacing: 0.02em;
+}
+
+.effort-fieldset {
+  margin-top: 12px;
+}
+
+.effort-fieldset .segmented-control {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.accept-increase {
+  margin-bottom: 12px;
+}
+
+.exercise-footer {
+  display: flex;
+  justify-content: flex-end;
+  margin-top: 10px;
+}
+
+.skip-toggle {
+  color: var(--muted);
+  font-size: 0.76rem;
+}
+
+.exercise-card.exercise-skipped {
+  background: var(--surface-muted);
+}
+
+.exercise-card.exercise-skipped .exercise-header {
+  margin-bottom: 0;
+}
+
+.exercise-card.exercise-skipped h2 {
+  color: var(--muted);
+}
