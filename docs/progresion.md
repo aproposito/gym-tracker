@@ -2,15 +2,17 @@
 
 Por defecto, cada ejercicio por repeticiones tiene tres series. Las rutinas
 personalizadas conservan su número de series. La primera es una aproximación:
-8 repeticiones, a ritmo normal y en torno al 65 % del peso de trabajo. Se puede
-registrar, pero no cuenta para la progresión, las marcas o el volumen de trabajo.
+a ritmo normal. Se puede registrar, pero no cuenta para la progresión,
+las marcas o el volumen de trabajo.
 Farmer Walk y la plancha conservan su formato.
 
-- **TriCon:** dos series de trabajo de nueve repeticiones al mismo peso y con
-  el tempo completo. Completa cuatro sesiones consecutivas con la misma
+- **TriCon:** nueve repeticiones de aproximación al 80 % sin isométrico ni
+  excéntrica lenta. Luego dos series de trabajo de nueve repeticiones al peso
+  objetivo con el tempo completo. Completa cuatro sesiones consecutivas con la misma
   carga y confirma que mantuviste la técnica con unas dos repeticiones de margen.
-- **Volumen:** en tres series, la primera es fácil, la segunda de trabajo
-  comienza cerca del 92 % del objetivo y la tercera usa el peso objetivo.
+- **Volumen:** diez repeticiones de aproximación al 75 %. La segunda serie
+  parte del 92,5 % si no hay una carga anterior que conservar, y la tercera
+  usa el peso objetivo. Ambas progresan en el rango configurado (10–12 por defecto).
   Para progresar, completa el tope de tu rango en ambas series de trabajo
   durante tres sesiones consecutivas con el mismo par de cargas y con margen.
   Si la segunda quedó claramente holgada tres veces, la app propone aumentar

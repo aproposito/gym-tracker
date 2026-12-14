@@ -365,11 +365,11 @@ test("una sesión nueva lleva aproximación en la primera serie y el peso actual
 
   const warmup = first.sets[0];
   assert.equal(warmup.role, "warmup");
-  assert.equal(warmup.targetMin, 8);
-  assert.equal(warmup.targetMax, 8);
-  assert.equal(warmup.reps, 8);
-  // Aproximación al 65 % de 30 kg, en kilos enteros.
-  assert.equal(warmup.weight, "20");
+  assert.equal(warmup.targetMin, 9);
+  assert.equal(warmup.targetMax, 9);
+  assert.equal(warmup.reps, 9);
+  // Aproximación al 80 % de 30 kg, en kilos enteros.
+  assert.equal(warmup.weight, "24");
 
   const work = first.sets[1];
   assert.equal(work.role, "work");
@@ -461,12 +461,32 @@ test("volumen reparte peso por serie: aproximación, segunda y objetivo", () => 
   const row = state.activeSession.exercises.find((item) => item.templateExerciseId === "hip-thrust");
 
   assert.equal(row.sets[0].role, "warmup");
-  assert.equal(row.sets[0].reps, 8);
-  assert.equal(row.sets[0].weight, "39"); // 60 * 0,65 = 39
+  assert.equal(row.sets[0].reps, 10);
+  assert.equal(row.sets[0].weight, "45"); // 60 * 0,75 = 45
   assert.equal(row.sets[1].role, "work");
   assert.equal(row.sets[1].weight, "56"); // 60 * 0,925 ≈ 55,5 -> 56
   assert.equal(row.sets[2].role, "work");
   assert.equal(row.sets[2].weight, "60");
+  for (const set of row.sets.slice(1)) {
+    assert.equal(set.targetMin, 10);
+    assert.equal(set.targetMax, 12);
+    assert.equal(set.reps, 10);
+  }
+});
+
+test("en volumen la aproximación sigue en diez y ambas series de trabajo avanzan hasta doce", () => {
+  for (const [previous, expected] of [[10, 11], [11, 12], [12, 12]]) {
+    let state = createDefaultState();
+    const exercise = state.routines[0].exercises[1];
+    exercise.id = "hip-thrust";
+    exercise.defaultWeight = "60";
+    const prior = sessionPyramid("2026-08-01", { second: "56", top: "60", reps: previous, exerciseId: exercise.id });
+    prior.exercises[0].name = exercise.name;
+    state.history = [prior];
+    state = createWorkoutSession(state, "routine-a");
+    const row = state.activeSession.exercises.find((item) => item.templateExerciseId === exercise.id);
+    assert.deepEqual(row.sets.map((set) => set.reps), [10, expected, expected]);
+  }
 });
 
 test("la segunda serie recuerda el peso realmente usado la última vez, no solo la fórmula", () => {
@@ -767,7 +787,7 @@ test("la media serie es opcional, persiste y no aumenta el volumen de trabajo", 
   state = normalizeState(JSON.parse(JSON.stringify(state)));
   const sets = state.activeSession.exercises[1].sets;
   assert.equal(sets.length, 4);
-  assert.deepEqual(sets.map((set) => Number(set.weight)), [57, 68, 80, 87]);
+  assert.deepEqual(sets.map((set) => Number(set.weight)), [65, 68, 80, 87]);
   assert.equal(sets[1].extraWarmup, true);
   assert.equal(sets[1].targetMin, 3);
   assert.equal(toggleExtraWarmup(state, id).activeSession.exercises[1].sets.length, 3);

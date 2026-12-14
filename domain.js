@@ -42,8 +42,10 @@ export const STALE_SESSIONS = 3;
  * sesión, pero no para récords, progreso, volumen de trabajo ni como entrada
  * de la progresión de carga.
  */
-export const WARMUP_REPS = 8; // dentro del rango pactado 6-8
-export const WARMUP_WEIGHT_RATIO = 0.65; // dentro de 60-70 % del peso de trabajo
+const WARMUP_BY_STYLE = {
+  tricon: { reps: 9, weightRatio: 0.80 },
+  volumen: { reps: 10, weightRatio: 0.75 }
+};
 
 /** Volumen: penúltima serie de trabajo, dentro de 90-95 % del objetivo. */
 export const SECOND_SET_WEIGHT_RATIO = 0.925;
@@ -482,13 +484,13 @@ export function getExerciseProgression(history, exercise, options = {}) {
     stale: false,
     blockedByReadiness: false,
     hasWarmup,
-    warmupReps: hasWarmup ? WARMUP_REPS : null,
+    warmupReps: hasWarmup ? WARMUP_BY_STYLE[style].reps : null,
     // Sin peso de referencia todavía (primera vez, sin historial ni peso por
     // defecto) se deja en blanco para que la cadena de reserva habitual
     // (peso anterior en ese hueco, o el de la plantilla) decida, en vez de
     // proponer una aproximación a "0 kg".
     warmupWeight: hasWarmup && Number(currentWeight) > 0
-      ? roundToLoadableWeight(Number(currentWeight) * WARMUP_WEIGHT_RATIO)
+      ? roundToLoadableWeight(Number(currentWeight) * WARMUP_BY_STYLE[style].weightRatio)
       : null,
     secondWeight: null,
     prefillSecondWeight: null,

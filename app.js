@@ -31,7 +31,7 @@ import {
   todayKey,
   toggleExerciseSkipped,
   updateReadinessCheckin
-} from "./domain.js?v=21";
+} from "./domain.js?v=22";
 import { isRoundExercise, currentRoundIndex, roundRemaining, toggleRoundTimer, completeRound, undoRound, editPendingRounds } from "./rounds.js";
 import {
   computeDailyReadiness,
