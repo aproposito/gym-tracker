@@ -1,4 +1,8 @@
 import { isRoundExercise } from "./rounds.js";
+import {
+  isWallSit, normalizeWallSitTimer, wallSitHeight,
+  WALL_SIT_ROUTINE_ID, WALL_SIT_SERIES, WALL_SIT_WORK_SECONDS
+} from "./wall-sit.js";
 
 export const STORAGE_KEY = "gymTracker.v3";
 export const LEGACY_STORAGE_KEYS = ["gymTracker.v2", "gymTracker.v1"];
@@ -102,7 +106,7 @@ export function normalizeState(value) {
 
   const fallback = createDefaultState();
   const routines = Array.isArray(value.routines) && value.routines.length
-    ? value.routines.map(normalizeRoutine)
+    ? normalizeRoutines(value.routines)
     : fallback.routines;
   const history = Array.isArray(value.history)
     ? value.history.map(normalizeHistorySession).filter(Boolean)
@@ -143,7 +147,7 @@ export function migrateState(value) {
 // V2 -> V3: los ejercicios ganan rango de repeticiones y la capa de readiness
 // pasa a estar apagada. Rutinas, historial y ajustes se conservan intactos.
 export function migrateV2ToV3(previous) {
-  const routines = (Array.isArray(previous.routines) ? previous.routines : []).map(normalizeRoutine);
+  const routines = Array.isArray(previous.routines) ? previous.routines : [];
   const history = (Array.isArray(previous.history) ? previous.history : [])
     .map(normalizeHistorySession)
     .filter(Boolean);
@@ -156,7 +160,7 @@ export function migrateV2ToV3(previous) {
     readinessEnabled: false
   };
 
-  const finalRoutines = routines.length ? routines : fallback.routines;
+  const finalRoutines = routines.length ? normalizeRoutines(routines) : fallback.routines;
   if (!finalRoutines.some((routine) => routine.id === settings.selectedRoutineId)) {
     settings.selectedRoutineId = getSuggestedRoutineId({ routines: finalRoutines, history });
   }
@@ -185,7 +189,7 @@ export function migrateLegacyState(legacy) {
     : Array.isArray(legacy.exercises)
       ? [{ id: "routine-a", name: "Rutina A", exercises: legacy.exercises }]
       : fallback.routines;
-  const routines = sourceRoutines.map(normalizeRoutine);
+  const routines = normalizeRoutines(sourceRoutines);
   const history = Array.isArray(legacy.history)
     ? legacy.history.map(normalizeHistorySession).filter(Boolean)
     : [];
@@ -230,6 +234,7 @@ export function createWorkoutSession(state, routineId, options = {}) {
   const readinessBand = state.settings?.readinessEnabled ? readinessBandForToday(state.readiness) : null;
 
   const exercises = routine.exercises.map((exercise) => {
+    if (isWallSit(exercise)) return createWallSitExercise(exercise, idFactory());
     const previousExercise = findSessionExercise(previousSession, exercise);
     const progression = getExerciseProgression(state.history, exercise, { readinessBand });
     const setPlan = isRoundExercise(exercise) ? null : buildSetPlan(exercise, progression);
@@ -277,6 +282,7 @@ export function createWorkoutSession(state, routineId, options = {}) {
       routineId: routine.id,
       routineName: routine.name,
       startedAt: now,
+      ...(routineId === WALL_SIT_ROUTINE_ID ? { wallSitHeightCm: null } : {}),
       readiness: state.settings?.readinessEnabled ? readinessSnapshot(state.readiness) : null,
       exercises,
       restTimer: {
@@ -286,6 +292,32 @@ export function createWorkoutSession(state, routineId, options = {}) {
         endsAt: null
       }
     }
+  };
+}
+
+function createWallSitExercise(template, id) {
+  return {
+    id,
+    templateExerciseId: template.id,
+    name: template.name,
+    format: "wall-sit",
+    measure: "seconds",
+    progression: null,
+    effort: null,
+    skipped: false,
+    wallSitTimer: null,
+    sets: Array.from({ length: WALL_SIT_SERIES }, () => ({
+      target: WALL_SIT_WORK_SECONDS,
+      targetMin: WALL_SIT_WORK_SECONDS,
+      targetMax: WALL_SIT_WORK_SECONDS,
+      role: "work",
+      weight: "",
+      previousWeight: "",
+      previousReps: null,
+      reps: null,
+      done: false,
+      completedAt: null
+    }))
   };
 }
 
@@ -306,7 +338,10 @@ export function completeWorkoutSession(state, options = {}) {
     ? Math.max(0, Math.round((completedTime - startedTime) / 1000))
     : 0;
   delete session.restTimer;
-  session.exercises.forEach((exercise) => { delete exercise.roundTimer; });
+  session.exercises.forEach((exercise) => {
+    delete exercise.roundTimer;
+    delete exercise.wallSitTimer;
+  });
 
   const nextState = {
     ...cloneData(state),
@@ -924,13 +959,13 @@ function applyStartingLoadRecalibration(routines, history, settings) {
 // ─── Consultas ───────────────────────────────────────────────────────────────
 
 export function getSuggestedRoutineId(state) {
-  const routines = state.routines || [];
+  const routines = (state.routines || []).filter((routine) => routine.id !== WALL_SIT_ROUTINE_ID);
   if (!routines.length) {
     return "";
   }
 
   const latest = [...(state.history || [])]
-    .filter((session) => session.routineId)
+    .filter((session) => session.routineId && session.routineId !== WALL_SIT_ROUTINE_ID)
     .sort((a, b) => sessionTime(b) - sessionTime(a))[0];
   if (!latest) {
     return routines[0].id;
@@ -1172,7 +1207,8 @@ export function buildDefaultRoutines() {
         templateExercise("c-leg-curl", "Curl femoral", 3, 12),
         templateExercise("c-plank", "Plancha", 3, 40, "seconds")
       ]
-    }
+    },
+    wallSitRoutine()
   ];
 }
 
@@ -1228,6 +1264,29 @@ function templateExercise(id, name, setCount, target, measure = "reps") {
 
 function farmerWalkExercise(id) {
   return { id, name: "Farmer Walk", format: "rounds", measure: "seconds", style: "volumen", setCount: 6, targetMin: 30, targetMax: 30, defaultWeight: "", increment: 5 };
+}
+
+function wallSitRoutine() {
+  return {
+    id: WALL_SIT_ROUTINE_ID,
+    name: "Rutina D",
+    exercises: [{
+      id: "d-wall-sit",
+      name: "Sentadilla isométrica de pared",
+      format: "wall-sit",
+      measure: "seconds",
+      setCount: WALL_SIT_SERIES,
+      targetMin: WALL_SIT_WORK_SECONDS,
+      targetMax: WALL_SIT_WORK_SECONDS
+    }]
+  };
+}
+
+function normalizeRoutines(routines) {
+  return [
+    ...routines.filter((routine) => routine.id !== WALL_SIT_ROUTINE_ID).map(normalizeRoutine),
+    wallSitRoutine()
+  ];
 }
 
 function normalizeRoutine(routine, index = 0) {
@@ -1323,6 +1382,7 @@ function normalizeHistorySession(session) {
     startedAt: session.startedAt || completedAt,
     completedAt,
     durationSeconds: Math.max(0, Number(session.durationSeconds) || 0),
+    ...(session.routineId === WALL_SIT_ROUTINE_ID ? { wallSitHeightCm: wallSitHeight(session.wallSitHeightCm) } : {}),
     readiness: session.readiness ? normalizeStoredReadiness(session.readiness) : null,
     exercises: session.exercises.map(normalizeSessionExercise)
   };
@@ -1334,8 +1394,15 @@ function normalizeActiveSession(session, restSeconds) {
     routineId: session.routineId || "",
     routineName: session.routineName || "Rutina",
     startedAt: session.startedAt || new Date().toISOString(),
+    ...(session.routineId === WALL_SIT_ROUTINE_ID ? { wallSitHeightCm: wallSitHeight(session.wallSitHeightCm) } : {}),
     readiness: session.readiness ? normalizeStoredReadiness(session.readiness) : null,
-    exercises: Array.isArray(session.exercises) ? session.exercises.map(normalizeSessionExercise) : [],
+    exercises: Array.isArray(session.exercises) ? session.exercises.map((exercise, index) => {
+      const normalized = normalizeSessionExercise(exercise, index);
+      if (isWallSit(normalized)) {
+        normalized.wallSitTimer = normalizeWallSitTimer({ ...normalized, wallSitTimer: exercise.wallSitTimer });
+      }
+      return normalized;
+    }) : [],
     restTimer: normalizeRestTimer(session.restTimer, restSeconds)
   };
 }
@@ -1359,6 +1426,7 @@ function normalizeSessionExercise(exercise, index = 0) {
     // asume. null si no se ha registrado nada.
     effort: exercise.effort === "margin" || exercise.effort === "easy" ? exercise.effort : null,
     skipped: Boolean(exercise.skipped),
+    ...(isWallSit(exercise) ? { format: "wall-sit" } : {}),
     ...(isRoundExercise(exercise) ? {
       format: "rounds",
       roundTimer: exercise.roundTimer && Number.isInteger(exercise.roundTimer.index)

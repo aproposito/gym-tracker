@@ -18,6 +18,10 @@ conexión después de la primera carga.
   persistente en una ficha compacta. Las rondas se confirman manualmente y el
   detalle queda plegado. Peso, duración y rondas son editables; los cambios solo
   afectan a las rondas pendientes. Plancha se conserva en C y se retira de A.
+- Rutina D de sentadilla isométrica de pared, elegida desde Hoy. Cuatro series
+  de hasta 2:00 y tres descansos de 2:00. Registra el tiempo realizado y, si
+  quieres, la altura de los glúteos al suelo. El reloj recupera su estado al
+  volver a la app. Para ver los avisos a tiempo, mantén la app visible.
 - Copia de seguridad por descarga, compartir e importación JSON, y exportación CSV.
 - Readiness con Apple Salud **como capa opcional**.
 - Instalación PWA y funcionamiento offline.

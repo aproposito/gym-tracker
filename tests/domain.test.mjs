@@ -57,7 +57,7 @@ test("migra V1 sin sustituir rutinas personalizadas ni el historial", () => {
   const migrated = normalizeState(legacy);
 
   assert.equal(migrated.schemaVersion, SCHEMA_VERSION);
-  assert.equal(migrated.routines.length, 1);
+  assert.deepEqual(migrated.routines.map((routine) => routine.id), ["custom-a", "routine-d"]);
   assert.equal(migrated.routines[0].name, "Mi rutina");
   assert.equal(migrated.routines[0].exercises[0].measure, "seconds");
   assert.equal(migrated.routines[0].exercises[0].targetMin, 45);

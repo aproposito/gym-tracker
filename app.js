@@ -14,6 +14,7 @@ import {
   discardWorkoutSession,
   emptyReadiness,
   getExerciseProgress,
+  getLastRoutineSession,
   getLatestSession,
   getPersonalRecords,
   getSessionTotals,
@@ -31,8 +32,13 @@ import {
   todayKey,
   toggleExerciseSkipped,
   updateReadinessCheckin
-} from "./domain.js?v=22";
+} from "./domain.js?v=23";
 import { isRoundExercise, currentRoundIndex, roundRemaining, toggleRoundTimer, completeRound, undoRound, editPendingRounds } from "./rounds.js";
+import {
+  advanceWallSitClock, confirmWallSitWork, endWallSitWork, isWallSit, setWallSitTarget,
+  toggleWallSitClock, wallSitHeight, wallSitView,
+  WALL_SIT_ROUTINE_ID, WALL_SIT_REST_SECONDS, WALL_SIT_WORK_SECONDS
+} from "./wall-sit.js";
 import {
   computeDailyReadiness,
   mergeHealthDays,
@@ -183,6 +189,7 @@ function bindEvents() {
   elements.confirmDiscardButton.addEventListener("click", confirmDiscardWorkout);
   elements.sessionExerciseList.addEventListener("input", handleSessionInput);
   elements.sessionExerciseList.addEventListener("change", handleRoundChange);
+  elements.sessionExerciseList.addEventListener("change", handleWallSitChange);
   elements.sessionExerciseList.addEventListener("click", handleSessionClick);
   elements.timerToggleButton.addEventListener("click", toggleRestTimer);
   elements.timerResetButton.addEventListener("click", resetRestTimer);
@@ -222,6 +229,7 @@ function bindEvents() {
     if (currentView === "history") renderProgress();
   });
   document.addEventListener("visibilitychange", tickClocks);
+  window.addEventListener("pageshow", tickWallSit);
 }
 
 function render() {
@@ -368,7 +376,9 @@ function renderHomeRoutine() {
     "home-routine"
   );
   elements.nextWorkoutTitle.textContent = selected?.name || "Sin rutinas";
-  elements.routineSummary.textContent = `${selected?.exercises.length || 0} ejercicios`;
+  elements.routineSummary.textContent = selected?.id === WALL_SIT_ROUTINE_ID
+    ? "Sentadilla isométrica de pared · 4 series"
+    : `${selected?.exercises.length || 0} ejercicios`;
   elements.routineSuggestionLabel.textContent = selected?.id === suggestedId ? "Siguiente sugerida" : "Rutina elegida";
   elements.startWorkoutButton.disabled = !selected || !selected.exercises.length;
 }
@@ -451,6 +461,13 @@ function renderSession() {
   elements.sessionProgressText.textContent = `${totals.done} de ${totals.total} series`;
   elements.sessionProgressPercent.textContent = `${percentage}%`;
   elements.sessionProgressBar.style.width = `${percentage}%`;
+  const wallSit = session.exercises.find(isWallSit);
+  const phase = wallSit && wallSitView(wallSit).phase;
+  elements.finishWorkoutButton.hidden = Boolean(wallSit && !totals.done);
+  elements.finishWorkoutButton.disabled = phase === "work" || phase === "confirm";
+  elements.finishWorkoutButton.textContent = wallSit && totals.done < totals.total
+    ? "Guardar sesión parcial"
+    : "Guardar entrenamiento";
   const openDetails = [...elements.sessionExerciseList.querySelectorAll("details[open]")].map((node) => node.closest("[data-session-exercise-id]").dataset.sessionExerciseId);
   elements.sessionExerciseList.innerHTML = session.exercises.map(sessionExerciseHtml).join("");
   openDetails.forEach((id) => {
@@ -462,6 +479,7 @@ function renderSession() {
 }
 
 function sessionExerciseHtml(exercise) {
+  if (isWallSit(exercise)) return wallSitHtml(exercise);
   if (isRoundExercise(exercise)) return roundExerciseHtml(exercise);
   const skipButton = `<button class="text-button skip-toggle" type="button" data-exercise-action="skip">${exercise.skipped ? "Deshacer omitir" : "Omitir hoy"}</button>`;
 
@@ -542,6 +560,92 @@ function increaseActionHtml(exercise) {
     return `<button class="secondary-button full accept-increase" type="button" data-exercise-action="accept-second">Ajustar solo la segunda a ${to} kg</button>`;
   }
   return "";
+}
+
+function wallSitHtml(exercise) {
+  const { phase, index, target, remaining, running, elapsed } = wallSitView(exercise);
+  const { sets } = exercise;
+  const finished = phase === "finished";
+  const rest = phase === "rest";
+  const confirm = phase === "confirm";
+  const setup = phase === "ready" && index === 0;
+  const height = state.activeSession.wallSitHeightCm;
+  const lastHeight = getLastRoutineSession(
+    state.history.filter((session) => session.wallSitHeightCm != null), WALL_SIT_ROUTINE_ID
+  )?.wallSitHeightCm;
+  const status = finished ? "Cuatro series registradas"
+    : rest ? `Descanso · antes de la serie ${index + 1} de ${sets.length}`
+    : `Trabajo · serie ${index + 1} de ${sets.length}`;
+  const toggleLabel = phase === "ready"
+    ? (setup ? "Iniciar serie 1" : "Iniciar siguiente serie")
+    : (running ? "Pausar" : "Continuar");
+
+  return `<article class="exercise-card round-exercise wall-sit" data-session-exercise-id="${escapeAttribute(exercise.id)}">
+    <h2>${escapeHtml(exercise.name)}</h2>
+    <div class="wall-sit-fields">
+      <label><span>Altura de los glúteos al suelo (cm)</span>
+        <input type="number" inputmode="decimal" min="0.1" step="any" value="${height ?? ""}" data-wall-sit-height>
+      </label>
+      <p class="round-previous">${lastHeight ? `Última altura registrada: ${formatNumber(lastHeight)} cm · ` : ""}Opcional</p>
+      ${setup ? `<label><span>Segundos de trabajo por serie</span>
+        <input type="number" inputmode="numeric" min="1" max="${WALL_SIT_WORK_SECONDS}" step="1" value="${target}" data-wall-sit-target>
+      </label>
+      <p class="round-previous" data-wall-sit-plan>${wallSitPlan(sets.length, target)}</p>` : ""}
+    </div>
+    <div class="round-segments" style="--round-count: ${sets.length}" aria-hidden="true">
+      ${sets.map((set, i) => `<span class="${set.done ? "complete" : i === index ? "current" : ""}"></span>`).join("")}
+    </div>
+    <p class="round-status" aria-live="polite">${status}${confirm && remaining === 0 ? " · Tiempo terminado" : ""}</p>
+    ${finished ? "" : `<p class="wall-sit-goal">Objetivo <span data-wall-sit-goal>${formatTimer(rest ? WALL_SIT_REST_SECONDS : target)}</span></p>
+      ${confirm ? `<label class="wall-sit-actual"><span>Segundos realizados</span>
+        <input type="number" inputmode="numeric" min="1" max="${target}" step="1" value="${elapsed}" data-wall-sit-actual>
+      </label>
+      <button class="primary-button full round-toggle" type="button" data-wall-sit-action="confirm">Confirmar serie</button>` :
+      `<div class="round-clock" role="timer" aria-label="${rest ? "Tiempo de descanso" : "Tiempo de trabajo"}" data-wall-sit-clock>${formatTimer(remaining)}</div>
+      <button class="primary-button full round-toggle" type="button" data-wall-sit-action="toggle">${toggleLabel}</button>
+      ${phase === "work" ? '<button class="secondary-button full" type="button" data-wall-sit-action="end">Terminar serie</button>' : ""}`}`}
+    ${sets.some((set) => set.done) ? `<p class="wall-sit-result">Registrado · ${sets.filter((set) => set.done).map((set) => formatTimer(set.reps)).join(" · ")}</p>` : ""}
+  </article>`;
+}
+
+function wallSitPlan(count, target) {
+  return `${count} × ${formatTimer(target)} · ${count - 1} descansos de ${formatTimer(WALL_SIT_REST_SECONDS)}`;
+}
+
+function handleWallSitChange(event) {
+  if (!event.target.matches("[data-wall-sit-target]")) return;
+  const exercise = state.activeSession?.exercises.find(isWallSit);
+  if (!exercise) return;
+  if (!setWallSitTarget(exercise, event.target.value)) {
+    showToast(`Indica entre 1 y ${WALL_SIT_WORK_SECONDS} segundos de trabajo.`);
+  }
+  const { target } = wallSitView(exercise);
+  const card = event.target.closest(".wall-sit");
+  event.target.value = target;
+  card.querySelector("[data-wall-sit-clock]").textContent = formatTimer(target);
+  card.querySelector("[data-wall-sit-goal]").textContent = formatTimer(target);
+  card.querySelector("[data-wall-sit-plan]").textContent = wallSitPlan(exercise.sets.length, target);
+  saveState();
+}
+
+function handleWallSitClick(button) {
+  const exercise = state.activeSession.exercises.find(isWallSit);
+  if (!exercise) return;
+  const action = button.dataset.wallSitAction;
+  if (action === "toggle") toggleWallSitClock(exercise);
+  if (action === "end") endWallSitWork(exercise);
+  if (action === "confirm") {
+    const input = button.closest(".wall-sit").querySelector("[data-wall-sit-actual]");
+    if (!confirmWallSitWork(exercise, input.value)) {
+      showToast(`Indica entre 1 y ${input.max} segundos realizados.`);
+      input.focus();
+      return;
+    }
+  }
+  saveState();
+  renderSession();
+  elements.sessionExerciseList.querySelector(".wall-sit .round-toggle")?.focus({ preventScroll: true });
+  if (wallSitView(exercise).phase === "finished") elements.finishWorkoutButton.focus({ preventScroll: true });
 }
 
 function roundExerciseHtml(exercise) {
@@ -696,6 +800,11 @@ function progressionHint(progression) {
 }
 
 function handleSessionInput(event) {
+  if (event.target.matches("[data-wall-sit-height]") && state.activeSession) {
+    state.activeSession.wallSitHeightCm = wallSitHeight(event.target.value);
+    saveState();
+    return;
+  }
   if (event.target.matches('[data-round-field="weight"]')) {
     const exercise = roundExerciseFor(event.target);
     if (exercise) { editPendingRounds(exercise, "weight", event.target.value); saveState(); }
@@ -723,6 +832,8 @@ function handleSessionInput(event) {
 function handleSessionClick(event) {
   if (event.target.closest("[data-round-action]")) { handleRoundClick(event); return; }
   if (!state.activeSession) return;
+  const wallSitButton = event.target.closest("[data-wall-sit-action]");
+  if (wallSitButton) { handleWallSitClick(wallSitButton); return; }
 
   const effortButton = event.target.closest("[data-effort-value]");
   if (effortButton) {
@@ -838,15 +949,33 @@ function effectiveTimerRemaining(timer) {
 function renderTimer() {
   const timer = state.activeSession?.restTimer;
   if (!timer) return;
-  elements.timerDock.hidden = state.activeSession.exercises.some((exercise) => isRoundExercise(exercise) && exercise.roundTimer);
+  elements.timerDock.hidden = state.activeSession.exercises.some(
+    (exercise) => isWallSit(exercise) || (isRoundExercise(exercise) && exercise.roundTimer)
+  );
   const remaining = effectiveTimerRemaining(timer);
   elements.timerDisplay.textContent = formatTimer(remaining);
   elements.timerToggleButton.textContent = timer.running ? "Pausar" : remaining === 0 ? "Repetir" : "Iniciar";
 }
 
+function tickWallSit() {
+  const exercise = state.activeSession?.exercises.find(isWallSit);
+  if (!exercise) return;
+  const expired = advanceWallSitClock(exercise);
+  if (expired) {
+    saveState();
+    renderSession();
+    showToast(expired === "work" ? "Tiempo terminado. Confirma la serie." : "Descanso terminado.");
+    if (!document.hidden && navigator.vibrate) navigator.vibrate([120, 80, 120]);
+    return;
+  }
+  const clock = elements.sessionExerciseList.querySelector("[data-wall-sit-clock]");
+  if (clock) clock.textContent = formatTimer(wallSitView(exercise).remaining);
+}
+
 function tickClocks() {
   const session = state.activeSession;
   if (!session) return;
+  tickWallSit();
   session.exercises.filter(isRoundExercise).forEach((exercise) => {
     if (!exercise.roundTimer?.running) return;
     const remaining = roundRemaining(exercise);
@@ -1077,12 +1206,12 @@ function historySessionHtml(session) {
         <div class="history-score">${totals.done}/${totals.total}${readiness}</div>
       </summary>
       <div class="history-detail">
-        ${(session.exercises || []).map(historyExerciseHtml).join("")}
+        ${(session.exercises || []).map((exercise) => historyExerciseHtml(exercise, session.wallSitHeightCm)).join("")}
       </div>
     </details>`;
 }
 
-function historyExerciseHtml(exercise) {
+function historyExerciseHtml(exercise, height) {
   const unit = exercise.measure === "seconds" ? "seg" : "reps";
   const first = exercise.sets[0];
   const range = first ? formatRange(first.targetMin, first.targetMax, unit) : "";
@@ -1090,6 +1219,7 @@ function historyExerciseHtml(exercise) {
     <div class="history-exercise">
       <strong>${escapeHtml(exercise.name)}</strong>
       <p>${exercise.sets.length} ${isRoundExercise(exercise) ? "rondas" : "series"} · objetivo ${escapeHtml(range)}</p>
+      ${isWallSit(exercise) && height != null ? `<p>Altura de los glúteos al suelo · ${formatNumber(height)} cm</p>` : ""}
       <div class="history-set-list">
         ${exercise.sets.map((set, index) => {
           // Se muestra lo realizado; el historial anterior a V3 no lo registró.
@@ -1247,6 +1377,10 @@ function renderRoutines() {
     "editor-routine"
   );
   elements.editorRoutineName.textContent = routine?.name || "Sin rutina";
+  const isWallSitRoutine = routine?.id === WALL_SIT_ROUTINE_ID;
+  elements.renameRoutineButton.hidden = isWallSitRoutine;
+  elements.deleteRoutineButton.hidden = isWallSitRoutine;
+  elements.addExerciseForm.hidden = isWallSitRoutine;
   elements.editableExerciseList.innerHTML = routine?.exercises.length
     ? routine.exercises.map((exercise, index) => editableExerciseHtml(exercise, index, routine.exercises.length)).join("")
     : '<div class="empty-state">Añade el primer ejercicio de esta rutina</div>';
@@ -1254,6 +1388,11 @@ function renderRoutines() {
 }
 
 function editableExerciseHtml(exercise, index, total) {
+  if (isWallSit(exercise)) return `<article class="edit-exercise">
+    <strong>${escapeHtml(exercise.name)}</strong>
+    <p>${wallSitPlan(exercise.setCount, exercise.targetMax)}</p>
+    <p>Puedes ajustar el tiempo de trabajo al empezar la sesión.</p>
+  </article>`;
   if (isRoundExercise(exercise)) return editableRoundExerciseHtml(exercise, index, total);
   return `
     <article class="edit-exercise" data-template-exercise-id="${escapeAttribute(exercise.id)}">
